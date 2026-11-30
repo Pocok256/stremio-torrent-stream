@@ -1,5 +1,5 @@
 import { NextFunction, Request, Response, Router } from "express";
-import { searchTorrents } from "./torrent/search.js";
+import { searchTorrents, TorrentSearchOptions } from "./torrent/search.js";
 import {
   getFile,
   getOrAddTorrent,
@@ -10,6 +10,14 @@ import {
   streamRequestAborted,
 } from "./torrent/webtorrent.js";
 import { getStreamingMimeType } from "./utils/file.js";
+import {
+  describeStreamRef,
+  getRequestOwner,
+  isStreamRefAllowed,
+  RequestAccess,
+  requireApiAccess,
+} from "./utils/access.js";
+import { decodeTorrentRef, encodeTorrentRef } from "./utils/stream-ref.js";
 import { captureException } from "./utils/sentry.js";
 
 export const router = Router();
@@ -25,35 +33,49 @@ const asyncRoute = (handler: AsyncRouteHandler) =>
     void Promise.resolve(handler(req, res, next)).catch(next);
   };
 
-router.get("/stats", (req, res) => {
+const getAccess = (res: Response) => res.locals.access as RequestAccess | undefined;
+
+// A token used to authenticate an API request also unlocks the server's tracker accounts.
+const withRequestToken = (options: TorrentSearchOptions | undefined, res: Response) => {
+  const token = getAccess(res)?.token;
+  if (!token || options?.ncore?.token) return options;
+  return { ...options, ncore: { ...options?.ncore, token } };
+};
+
+router.get("/stats", requireApiAccess, (req, res) => {
   const stats = getStats();
   res.json(stats);
 });
 
-router.get("/torrents/:query", asyncRoute(async (req, res) => {
+router.get("/torrents/:query", requireApiAccess, asyncRoute(async (req, res) => {
   const { query } = req.params;
-  const torrents = await searchTorrents(query);
+  const torrents = await searchTorrents(query, withRequestToken(undefined, res));
   res.json(torrents);
 }));
 
-router.post("/torrents/:query", asyncRoute(async (req, res) => {
+router.post("/torrents/:query", requireApiAccess, asyncRoute(async (req, res) => {
   const { query } = req.params;
-  const options = req.body;
+  const options = withRequestToken(req.body, res);
   const torrents = await searchTorrents(query, options);
   res.json(torrents);
 }));
 
-router.get("/torrent/:torrentUri", asyncRoute(async (req, res) => {
-  const { torrentUri } = req.params;
+router.get("/torrent/:torrentUri", requireApiAccess, asyncRoute(async (req, res) => {
+  const { torrentUri: torrentRef } = req.params;
+  const torrentUri = decodeTorrentRef(torrentRef)?.uri;
+  if (!torrentUri) return res.status(400).send("Invalid torrent reference");
 
   const torrent = await getTorrentInfo(torrentUri);
   if (!torrent) return res.status(500).send("Failed to get torrent");
+
+  // Links are bound to the token or admin login of this request.
+  const streamRef = encodeTorrentRef(torrentUri, getRequestOwner(getAccess(res)));
 
   torrent.files.forEach((file) => {
     file.url = [
       `${req.protocol}://${req.get("host")}`,
       "stream",
-      encodeURIComponent(torrentUri),
+      streamRef,
       encodeURIComponent(file.path),
     ].join("/");
   });
@@ -62,9 +84,19 @@ router.get("/torrent/:torrentUri", asyncRoute(async (req, res) => {
 }));
 
 router.get("/stream/:torrentUri/:filePath", asyncRoute(async (req, res) => {
-  const { torrentUri, filePath } = req.params;
+  const { torrentUri: torrentRef, filePath } = req.params;
+  // New stream URLs carry an encrypted reference, older ones the raw torrent link.
+  const ref = decodeTorrentRef(torrentRef);
+  if (!ref) return res.status(404).send("Unknown torrent reference");
+  // Who the link belongs to, for the logs (a token id, never the token itself).
+  const requester = describeStreamRef(ref);
+  if (!isStreamRefAllowed(ref)) {
+    console.warn(`Rejected stream link (${ref.kind}) [${requester}]: access token missing or revoked`);
+    return res.status(403).send("Access token missing or revoked");
+  }
+  const torrentUri = ref.uri;
 
-  const torrent = await getOrAddTorrent(torrentUri);
+  const torrent = await getOrAddTorrent(torrentUri, requester);
   if (!torrent) return res.status(500).send("Failed to add torrent");
 
   const file = getFile(torrent, filePath);
@@ -120,7 +152,7 @@ router.get("/stream/:torrentUri/:filePath", asyncRoute(async (req, res) => {
     videoStream.destroy?.();
 
     if (streamOpenedOnce) {
-      streamClosed(torrent, file.name);
+      streamClosed(torrent, file.name, requester);
     }
   };
 
@@ -163,7 +195,7 @@ router.get("/stream/:torrentUri/:filePath", asyncRoute(async (req, res) => {
         operation: "read",
       },
       extra: {
-        torrentUri,
+        torrentRef,
         filePath,
         start,
         end,
@@ -175,7 +207,7 @@ router.get("/stream/:torrentUri/:filePath", asyncRoute(async (req, res) => {
   res.once("close", closeStream);
   res.once("finish", closeStream);
 
-  streamOpened(torrent, file);
+  streamOpened(torrent, file, requester);
   streamOpenedOnce = true;
 
   res.writeHead(206, headers);

@@ -6,9 +6,7 @@ import { FormData } from "formdata-node";
 import { TorrentSearchResult } from "./search.js";
 import { isImdbId } from "../utils/imdb.js";
 import { captureException } from "../utils/sentry.js";
-
-const NCORE_USER = process.env.NCORE_USER;
-const NCORE_PASSWORD = process.env.NCORE_PASSWORD;
+import { NcoreAuthInput, resolveNcoreCredentials } from "../utils/ncore-auth.js";
 
 export enum NcoreCategory {
   Film_SD_HU = "xvid_hun",
@@ -24,14 +22,12 @@ export enum NcoreCategory {
 export const searchNcore = async (
   searchQuery: string,
   categories: NcoreCategory[],
-  ncoreUser?: string,
-  ncorePassword?: string
+  auth: NcoreAuthInput = {}
 ): Promise<TorrentSearchResult[]> => {
   try {
-    const user = ncoreUser || NCORE_USER;
-    const password = ncorePassword || NCORE_PASSWORD;
-
-    if (!user || !password) return [];
+    const credentials = resolveNcoreCredentials(auth);
+    if (!credentials) return [];
+    const { user, password } = credentials;
 
     const jar = new CookieJar();
     // @ts-ignore

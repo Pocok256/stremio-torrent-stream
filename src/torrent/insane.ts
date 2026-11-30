@@ -30,11 +30,18 @@ export const searchInsane = async (
   searchQuery: string,
   categories: InsaneCategory[],
   insaneUser?: string,
-  insanePassword?: string
+  insanePassword?: string,
+  allowServerAccount = false
 ): Promise<TorrentSearchResult[]> => {
   try {
-    const user = insaneUser || INSANE_USER;
-    const password = insanePassword || INSANE_PASSWORD;
+    // The request's own account comes first; the server's (INSANE_USER / INSANE_PASSWORD)
+    // needs a valid access token.
+    const [user, password] =
+      insaneUser && insanePassword
+        ? [insaneUser, insanePassword]
+        : allowServerAccount && INSANE_USER && INSANE_PASSWORD
+          ? [INSANE_USER, INSANE_PASSWORD]
+          : [undefined, undefined];
 
     if (!user || !password) return [];
 

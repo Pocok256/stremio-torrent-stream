@@ -10,12 +10,20 @@ export const searchJackett = async (
   searchQuery: string,
   categories: JackettCategory[],
   jackettUrl?: string,
-  jackettKey?: string
+  jackettKey?: string,
+  allowServerAccount = false
 ): Promise<TorrentSearchResult[]> => {
-  try {
-    const url = jackettUrl || JACKETT_URL;
-    const key = jackettKey || JACKETT_KEY;
+  // The request's own Jackett comes first. The server's (JACKETT_URL / JACKETT_KEY) needs
+  // a valid access token and is never mixed with request values: that could send the
+  // server's API key to a URL chosen by the client.
+  const [url, key] =
+    jackettUrl && jackettKey
+      ? [jackettUrl, jackettKey]
+      : allowServerAccount && JACKETT_URL && JACKETT_KEY
+        ? [JACKETT_URL, JACKETT_KEY]
+        : [undefined, undefined];
 
+  try {
     if (!url || !key) return [];
 
     const client = new JackettApi(url, key);
@@ -44,7 +52,7 @@ export const searchJackett = async (
       extra: {
         searchQuery,
         categories,
-        url: jackettUrl || JACKETT_URL,
+        url,
       },
     });
     return [];

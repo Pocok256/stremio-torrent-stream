@@ -62,4 +62,29 @@ On the configuration screen you can set up your torrent site & Jackett credentia
 
 ![image](https://github.com/nyakaspeter/stremio-torrent-stream/assets/43880678/d9a581a9-8036-44ab-942a-3750261cb50c)
 
+### Access tokens (nCore token)
+
+Instead of entering your nCore username and password in the addon configuration (which Stremio then sends with every request), you can store the nCore account on the server and give each user a token:
+
+- `NCORE_USER` and `NCORE_PASSWORD`: the nCore account the server logs in with
+- `NCORE_TOKENS`: the accepted tokens, one per user, as a comma separated list (`token1,token2`) or a JSON array (`["token1","token2"]`)
+
+Enter the user's token in the **Access token (nCore token)** field of the configuration screen and leave the nCore username and password empty. Requests with a valid token use the server's nCore account, and also the server's Jackett (`JACKETT_URL`, `JACKETT_KEY`) and iNSANE (`INSANE_USER`, `INSANE_PASSWORD`) accounts if they are set. The server's accounts are never used without a valid token. Configurations that send their own username and password keep working.
+
+### Protecting the addon
+
+- `ADMIN_USER` and `ADMIN_PASSWORD`: the configuration page (`/` and `/configure`) asks for this login. If they are not set, the page is open to everyone.
+- `REQUIRE_ACCESS_TOKEN=true`: everything else requires a token from `NCORE_TOKENS`:
+  - Stremio: without a valid token the addon can't be installed (`manifest.json` returns 401) and returns no streams.
+  - Stream links are bound to the token they were issued for. Removing a token from `NCORE_TOKENS` (and restarting the server) disables that user's addon and all of their stream links; other users are not affected. Links from older versions (raw torrent links and `e1.` links) stop working, opening the title again gives a new link.
+  - REST API (`/stats`, `/torrent/…`, `/torrents/…`): send the token as `?token=<token>` or `Authorization: Bearer <token>`, or use the admin login.
+
+The log lines of downloads and streams (`Added torrent`, `Stream opened`, `Stream closed`) end with who requested them: `[token 3f9a1c2b]`, `[admin]` or `[no token]`. The token itself is never logged, only this id; at startup the server lists the id of every token in `NCORE_TOKENS` order (`Access token 2/3: 3f9a1c2b`). Links of a token that has been removed show up as `[removed owner 3f9a1c2b]`.
+
+`REQUIRE_ACCESS_TOKEN` defaults to `false`, which keeps everything working as before. To switch over: set the admin login, make sure every user has their own token in `NCORE_TOKENS` and has installed the addon with it, then set `REQUIRE_ACCESS_TOKEN=true`. Use the addon over HTTPS only: the admin login and the tokens travel with every request.
+
+### Stream URLs
+
+The stream URLs the addon gives to Stremio contain the torrent link encrypted, so private tracker download keys (like nCore's) don't show up in player requests or logs. Set `STREAM_URL_SECRET` to a random string (e.g. `openssl rand -hex 32`) and keep it unchanged: if it's missing, a random key is generated at startup and stream URLs saved before a restart (e.g. "Continue watching") stop working until you open the title again. Stream URLs from older versions, which contain the raw link, keep working.
+
 When you're done with the configuration hit the install button at the bottom, that will redirect you to Stremio where you can finally install the addon. If you've configured everything properly you'll see torrent results populating the stream list for movies and shows. Enjoy streaming!

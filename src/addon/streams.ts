@@ -7,6 +7,8 @@ import {
   searchTorrents,
 } from "../torrent/search.js";
 import { getTorrentInfo } from "../torrent/webtorrent.js";
+import { getValidToken, isAccessTokenRequired } from "../utils/access.js";
+import { encodeTorrentRef, StreamOwner } from "../utils/stream-ref.js";
 import { getReadableSize, isSubtitleFile, isVideoFile } from "../utils/file.js";
 import { getTitles } from "../utils/imdb.js";
 import { guessLanguage } from "../utils/language.js";
@@ -22,6 +24,7 @@ interface HandlerArgs {
     jackettUrl: string;
     jackettKey: string;
     enableNcore: string;
+    nCoreToken: string;
     nCoreUser: string;
     nCorePassword: string;
     enableInsane: string;
@@ -46,6 +49,14 @@ export const streamHandler = async ({
   config = {} as NonNullable<HandlerArgs["config"]>,
   req,
 }: HandlerArgs) => {
+  const accessToken = getValidToken(config.nCoreToken);
+  if (isAccessTokenRequired() && !accessToken) {
+    console.warn("Rejected stream list request without a valid access token");
+    return { streams: [] };
+  }
+  // Stream links are bound to the token, so removing the token disables them.
+  const owner: StreamOwner | undefined = accessToken ? { token: accessToken } : undefined;
+
   let torrents: TorrentSearchResult[] = [];
 
   const categories: TorrentCategory[] = [];
@@ -76,6 +87,7 @@ export const streamHandler = async ({
             apiKey: config.jackettKey,
           },
           ncore: {
+            token: config.nCoreToken,
             user: config.nCoreUser,
             password: config.nCorePassword,
           },
@@ -128,7 +140,7 @@ export const streamHandler = async ({
   let streams = (
     await Promise.allSettled(
       torrents.map((torrent) =>
-        getStreamsFromTorrent(req, torrent, season, episode)
+        getStreamsFromTorrent(req, torrent, season, episode, owner)
       )
     )
   ).flatMap((result, index) => {
@@ -175,7 +187,8 @@ export const getStreamsFromTorrent = async (
   req: Request,
   torrent: TorrentSearchResult,
   season?: string,
-  episode?: string
+  episode?: string,
+  owner?: StreamOwner
 ): Promise<
   {
     stream: Stremio.Stream;
@@ -229,9 +242,12 @@ export const getStreamsFromTorrent = async (
 
     const streamEndpoint = `${req.protocol}://${req.get("host")}/stream`;
 
+    // The torrent link may contain a private tracker key, so it is encrypted.
+    const torrentRef = encodeTorrentRef(uri, owner);
+
     const url = [
       streamEndpoint,
-      encodeURIComponent(uri),
+      torrentRef,
       encodeURIComponent(file.path),
     ].join("/");
 
@@ -239,7 +255,7 @@ export const getStreamsFromTorrent = async (
       id: index.toString(),
       url: [
         streamEndpoint,
-        encodeURIComponent(uri),
+        torrentRef,
         encodeURIComponent(sub.path),
       ].join("/"),
       lang: sub.name,

@@ -10,6 +10,7 @@ import { NcoreCategory, searchNcore } from "./ncore.js";
 import { searchYts } from "./yts.js";
 import { InsaneCategory, searchInsane } from "./insane.js";
 import { captureException } from "../utils/sentry.js";
+import { isValidNcoreToken } from "../utils/ncore-auth.js";
 
 export type TorrentCategory = "movie" | "show";
 
@@ -31,6 +32,7 @@ export interface TorrentSearchOptions {
   ncore?: {
     user?: string;
     password?: string;
+    token?: string;
   };
   insane?: {
     user?: string;
@@ -56,6 +58,10 @@ export const searchTorrents = async (
   const searchAllCategories = !options?.categories?.length;
   const searchAllSources = !options?.sources?.length;
 
+  // The access token (from NCORE_TOKENS) also unlocks the server's Jackett and iNSANE accounts.
+  const token = options?.ncore?.token;
+  const serverAccountsAllowed = !!token && isValidNcoreToken(token);
+
   const searches: {
     source: TorrentSource;
     promise: Promise<TorrentSearchResult[]>;
@@ -78,7 +84,8 @@ export const searchTorrents = async (
         query,
         Array.from(categories),
         options?.jackett?.url,
-        options?.jackett?.apiKey
+        options?.jackett?.apiKey,
+        serverAccountsAllowed
       ),
     });
   }
@@ -102,12 +109,7 @@ export const searchTorrents = async (
 
     searches.push({
       source: "ncore",
-      promise: searchNcore(
-        query,
-        Array.from(categories),
-        options?.ncore?.user,
-        options?.ncore?.password
-      ),
+      promise: searchNcore(query, Array.from(categories), options?.ncore),
     });
   }
 
@@ -138,7 +140,8 @@ export const searchTorrents = async (
         query,
         Array.from(categories),
         options?.insane?.user,
-        options?.insane?.password
+        options?.insane?.password,
+        serverAccountsAllowed
       ),
     });
   }

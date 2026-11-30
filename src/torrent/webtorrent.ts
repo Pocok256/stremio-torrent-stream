@@ -5,6 +5,7 @@ import path from "path";
 import WebTorrent, { Torrent } from "webtorrent";
 import { getReadableDuration, getReadableSize } from "../utils/file.js";
 import { captureException } from "../utils/sentry.js";
+import { redactTorrentUri } from "../utils/stream-ref.js";
 
 interface FileInfo {
   name: string;
@@ -102,10 +103,6 @@ const seedStartedAt = new Map<
 >();
 
 const fileProgressTrackers = new Map<string, FileProgressTracker>();
-
-streamClient.on("torrent", (torrent) => {
-  console.log(`Added torrent: ${torrent.name || torrent.infoHash}`);
-});
 
 // WebTorrent emits this at runtime; the installed @types/webtorrent version omits it.
 // @ts-expect-error - runtime WebTorrent remove event
@@ -252,7 +249,8 @@ const getExistingTorrent = async (uri: string) => {
   }
 };
 
-export const getOrAddTorrent = async (uri: string) => {
+// `requester` says in the logs who started a download, e.g. "token 3f9a1c2b".
+export const getOrAddTorrent = async (uri: string, requester = "no token") => {
   const pendingTorrent = pendingTorrents.get(uri);
   if (pendingTorrent) return pendingTorrent;
 
@@ -291,7 +289,7 @@ export const getOrAddTorrent = async (uri: string) => {
             operation: "add",
           },
           extra: {
-            uri,
+            uri: redactTorrentUri(uri),
           },
         });
         settle(undefined);
@@ -308,6 +306,7 @@ export const getOrAddTorrent = async (uri: string) => {
             deselect: true,
           },
           (torrent) => {
+            console.log(`Added torrent: ${torrent.name || torrent.infoHash} [${requester}]`);
             settle(torrent);
           }
         );
@@ -319,7 +318,7 @@ export const getOrAddTorrent = async (uri: string) => {
             operation: "add",
           },
           extra: {
-            uri,
+            uri: redactTorrentUri(uri),
           },
         });
         settle(undefined);
@@ -384,7 +383,7 @@ export const getTorrentInfo = async (uri: string) => {
           operation: "info",
         },
         extra: {
-          uri,
+          uri: redactTorrentUri(uri),
         },
       });
       settle(undefined);
@@ -412,7 +411,7 @@ export const getTorrentInfo = async (uri: string) => {
                 operation: "read-info",
               },
               extra: {
-                uri,
+                uri: redactTorrentUri(uri),
               },
             });
             settle(undefined);
@@ -429,7 +428,7 @@ export const getTorrentInfo = async (uri: string) => {
           operation: "info",
         },
         extra: {
-          uri,
+          uri: redactTorrentUri(uri),
         },
       });
       settle(undefined);
@@ -572,10 +571,11 @@ const trackFileProgress = (torrent: Torrent, file: Torrent["files"][number]) => 
 
 export const streamOpened = (
   torrent: Torrent,
-  file: Torrent["files"][number]
+  file: Torrent["files"][number],
+  requester = "no token"
 ) => {
   const hash = torrent.infoHash;
-  console.log(`Stream opened: ${file.name}`);
+  console.log(`Stream opened: ${file.name} [${requester}]`);
 
   const count = openStreams.get(hash) || 0;
   openStreams.set(hash, count + 1);
@@ -590,9 +590,9 @@ export const streamOpened = (
   }
 };
 
-export const streamClosed = (torrent: Torrent, fileName: string) => {
+export const streamClosed = (torrent: Torrent, fileName: string, requester = "no token") => {
   const hash = torrent.infoHash;
-  console.log(`Stream closed: ${fileName}`);
+  console.log(`Stream closed: ${fileName} [${requester}]`);
 
   const count = openStreams.get(hash) || 1;
   openStreams.set(hash, count - 1);

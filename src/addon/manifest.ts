@@ -41,6 +41,11 @@ export const manifest: Manifest = {
       default: "checked",
     },
     {
+      title: "Access token (nCore token)",
+      key: "nCoreToken",
+      type: "password",
+    },
+    {
       title: "nCore username",
       key: "nCoreUser",
       type: "text",
