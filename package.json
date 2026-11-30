@@ -5,13 +5,14 @@
   "main": "index.js",
   "type": "module",
   "engines": {
-    "node": ">=24.22.1"
+    "node": ">=24.22.3"
   },
   "scripts": {
     "build": "tsc",
     "test:webtorrent-patch": "node --test test/webtorrent-rarity-map.test.mjs",
     "start": "node --no-warnings dist/index.js",
-    "dev": "esrun --node-no-warnings --watch src/index.ts"
+    "dev": "esrun --node-no-warnings --watch src/index.ts",
+    "test": "tsc && node --test test/*.test.mjs"
   },
   "keywords": [],
   "author": "",
@@ -51,7 +52,8 @@
     "overrides": {
       "webrtc-polyfill": "1.2.2",
       "node-datachannel": "0.33.4",
-      "bittorrent-protocol": "4.1.21"
+      "bittorrent-protocol": "4.1.21",
+      "streamx": "2.28.1"
     },
     "patchedDependencies": {
       "stremio-addon-sdk@1.6.10": "patches/stremio-addon-sdk@1.6.10.patch",

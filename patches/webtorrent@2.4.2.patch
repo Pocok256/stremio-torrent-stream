@@ -1,4 +1,47 @@
+diff --git a/lib/peer.js b/lib/peer.js
+index 39d26b8091eb0b26393b929adef4d39498f59790..2b52e77df3daeaea9e717ee663ad91e13ffcad80 100644
+--- a/lib/peer.js
++++ b/lib/peer.js
+@@ -181,9 +181,16 @@ export default class Peer extends EventEmitter {
+ 
+   setThrottlePipes () {
+     const self = this
++    // Keep the throttles so destroy() can release them: a ThrottleGroup lives as long as
++    // the client and holds every throttle until it is destroyed, which would otherwise
++    // keep the whole pipeline (wire, connection, buffers) alive if the pipeline does not
++    // tear itself down (e.g. a clean remote close).
++    const downThrottle = this.throttleGroups.down.throttle()
++    const upThrottle = this.throttleGroups.up.throttle()
++    this._throttles = [downThrottle, upThrottle]
+     pipeline(
+       this.conn,
+-      this.throttleGroups.down.throttle(),
++      downThrottle,
+       new Transform({
+         transform (chunk, callback) {
+           self.emit('download', chunk.length)
+@@ -192,7 +199,7 @@ export default class Peer extends EventEmitter {
+         }
+       }),
+       this.wire,
+-      this.throttleGroups.up.throttle(),
++      upThrottle,
+       new Transform({
+         transform (chunk, callback) {
+           self.emit('upload', chunk.length)
+@@ -299,6 +306,10 @@ export default class Peer extends EventEmitter {
+       conn.destroy()
+     }
+     if (wire) wire.destroy()
++    if (this._throttles) {
++      for (const throttle of this._throttles) throttle.destroy()
++      this._throttles = null
++    }
+     if (swarm) swarm.removePeer(this.id)
+   }
+ }
 diff --git a/lib/rarity-map.js b/lib/rarity-map.js
+index 3b3433f88fc56d303fd28e953ce504ead80110ae..431ca7cd5bf62136b04ec071e8e36ffe36601504 100644
 --- a/lib/rarity-map.js
 +++ b/lib/rarity-map.js
 @@ -13,6 +13,8 @@ export default class RarityMap {
