@@ -53,3 +53,27 @@ index 3b3433f88fc56d303fd28e953ce504ead80110ae..431ca7cd5bf62136b04ec071e8e36ffe
        this._pieces[index] += 1
      }
      this._onWireBitfield = () => {
+diff --git a/lib/torrent.js b/lib/torrent.js
+index 5bd99b82447fb52d78f9ebdee5136e2c2ba7f46d..d483b229a3f045608f7791fa56146eabb9b45a8c 100644
+--- a/lib/torrent.js
++++ b/lib/torrent.js
+@@ -1368,7 +1368,18 @@ export default class Torrent extends EventEmitter {
+     if (IDLE_CALLBACK) {
+       IDLE_CALLBACK(() => this._updateWireWrapper(), { timeout: 250 })
+     } else {
+-      this._updateWireWrapper()
++      // Every received block and every HAVE message of every peer asks for an update.
++      // Running a full pass over all wires for each of them (from a microtask, before
++      // any I/O) kept the event loop busy for seconds at high download speeds. One pass
++      // per event loop turn, after the I/O of that turn, gives every wire the same
++      // chance to request more.
++      if (this._updateScheduled) return
++      this._updateScheduled = true
++      const schedule = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0)
++      schedule(() => {
++        this._updateScheduled = false
++        this._updateWireWrapper()
++      })
+     }
+   }
+ 
