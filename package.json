@@ -5,7 +5,7 @@
   "main": "index.js",
   "type": "module",
   "engines": {
-    "node": ">=24.22.3"
+    "node": ">=24.24.0"
   },
   "scripts": {
     "build": "tsc",
@@ -63,11 +63,13 @@
     "onlyBuiltDependencies": [
       "bufferutil",
       "esbuild",
-      "eztv-crawler",
       "fs-native-extensions",
       "node-datachannel",
       "utf-8-validate",
-      "utp-native",
+      "utp-native"
+    ],
+    "ignoredBuiltDependencies": [
+      "eztv-crawler",
       "yts-api-node"
     ]
   }

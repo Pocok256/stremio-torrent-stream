@@ -1,4 +1,4 @@
-ARG NODE_VERSION=24.22.3
+ARG NODE_VERSION=24.24.0
 ARG PNPM_VERSION=10.2.0
 ARG TS_VERSION=5.3.3
 
@@ -23,7 +23,6 @@ RUN --mount=type=bind,source=package.json,target=package.json \
     --mount=type=bind,source=pnpm-lock.yaml,target=pnpm-lock.yaml \
     --mount=type=bind,source=patches,target=patches \
     --mount=type=cache,target=/root/.local/share/pnpm/store \
-    pnpm config set ignore-scripts "eztv-crawler,yts-api-node" && \
     pnpm install --frozen-lockfile
 
 COPY . .
