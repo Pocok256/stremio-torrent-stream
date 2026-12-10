@@ -2,6 +2,7 @@ import "./dotenv.js";
 
 import type { Application, ErrorRequestHandler } from "express";
 import * as Sentry from "@sentry/node";
+import { formatError, toSafeError } from "./error.js";
 
 const parseBoolean = (value: string | undefined, defaultValue = false) => {
   if (value === undefined || value === "") return defaultValue;
@@ -50,7 +51,8 @@ export const captureException = (
   context?: SentryCaptureContext
 ) => {
   if (!sentryEnabled) return;
-  Sentry.captureException(error, context);
+  // Without the request and response an HTTP client attaches (cookies, download keys).
+  Sentry.captureException(toSafeError(error), context);
 };
 
 export const flushSentry = async (timeout = 2000) => {
@@ -59,7 +61,7 @@ export const flushSentry = async (timeout = 2000) => {
 };
 
 const requestErrorHandler: ErrorRequestHandler = (error, req, res, next) => {
-  console.error("Unhandled request error", error);
+  console.error(`Unhandled request error: ${formatError(error)}`);
 
   if (res.headersSent) {
     return next(error);

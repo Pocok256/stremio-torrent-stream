@@ -1,15 +1,13 @@
 import express, { Application, NextFunction, Request, Response } from "express";
 import stremio from "stremio-addon-sdk";
 import landingTemplate from "stremio-addon-sdk/src/landingTemplate.js";
-import { getValidToken, isAccessTokenRequired, logAccessMode } from "../utils/access.js";
+import { getValidToken } from "../utils/access.js";
 import { requireAdmin } from "../utils/admin-auth.js";
 import { manifest } from "./manifest.js";
 import { streamHandler } from "./streams.js";
 
-// Installing the addon needs a valid access token when tokens are required.
+// Installing the addon needs a valid access token.
 const requireManifestToken = (req: Request, res: Response, next: NextFunction) => {
-  if (!isAccessTokenRequired()) return next();
-
   let token: unknown;
   try {
     token = JSON.parse(req.params.config)?.nCoreToken;
@@ -53,7 +51,6 @@ export const serveHTTP = async (port: number) => {
 
   await listen(app, port);
   console.log(`HTTP addon listening on port ${port}`);
-  logAccessMode();
 
   return app;
 };

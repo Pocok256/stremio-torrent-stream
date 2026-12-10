@@ -10,13 +10,9 @@ import {
   StreamOwner,
 } from "./stream-ref.js";
 
-// The tokens in NCORE_TOKENS (one per user) are the access tokens of the addon. With
-// REQUIRE_ACCESS_TOKEN=true every endpoint except the configuration page needs one;
-// otherwise the addon stays open as before and a token only unlocks the server's
-// tracker accounts.
-
-export const isAccessTokenRequired = () =>
-  process.env.REQUIRE_ACCESS_TOKEN?.trim().toLowerCase() === "true";
+// The tokens in NCORE_TOKENS (one per user) are the access tokens of the addon. Every
+// endpoint except the configuration page needs one; the REST API also accepts the
+// admin login.
 
 export const getValidToken = (token: unknown) =>
   typeof token === "string" && token && isValidNcoreToken(token) ? token : undefined;
@@ -38,11 +34,11 @@ export const getRequestAccess = (req: Request): RequestAccess => ({
   admin: isAdminRequest(req),
 });
 
-/** For /stats, /torrent and /torrents: a token or the admin login when tokens are required. */
+/** For /stats, /torrent and /torrents: a token or the admin login. */
 export const requireApiAccess = (req: Request, res: Response, next: NextFunction) => {
   const access = getRequestAccess(req);
   res.locals.access = access;
-  if (!isAccessTokenRequired() || access.token || access.admin) return next();
+  if (access.token || access.admin) return next();
 
   if (getAdminCredentials()) return sendAdminChallenge(res);
   res.status(401).send("A valid access token is required");
@@ -65,14 +61,9 @@ export const getCurrentStreamOwners = (): StreamOwner[] => {
   return owners;
 };
 
-/**
- * Open mode accepts every link that decodes (raw, e1, e2). When tokens are required only
- * links bound to a token that is still configured (or to the current admin login) work.
- */
-export const isStreamRefAllowed = (ref: DecodedTorrentRef) => {
-  if (!isAccessTokenRequired()) return true;
-  return ref.kind === "e2" && !!ref.ownerId && isOwnedByAny(ref.ownerId, getCurrentStreamOwners());
-};
+/** Only links bound to a token that is still configured (or to the current admin login) work. */
+export const isStreamRefAllowed = (ref: DecodedTorrentRef) =>
+  isOwnedByAny(ref.ownerId, getCurrentStreamOwners());
 
 // Who a request or stream link belongs to, for logs. Never the token itself: logs are
 // easy to share, and a logged token could be used by anyone who reads it.
@@ -85,26 +76,26 @@ export const describeAccess = (access: RequestAccess | undefined) => {
 };
 
 export const describeStreamRef = (ref: DecodedTorrentRef) => {
-  if (ref.kind !== "e2" || !ref.ownerId) return "no token";
   const owner = findOwner(ref.ownerId, getCurrentStreamOwners());
   if (!owner) return `removed owner ${ownerIdFingerprint(ref.ownerId)}`;
   return "admin" in owner ? "admin" : `token ${ownerIdFingerprint(ref.ownerId)}`;
 };
 
-export const logAccessMode = () => {
+/**
+ * Checks the access settings at startup and lists the token ids. Throws when
+ * NCORE_TOKENS is empty, because then nobody could use the addon.
+ */
+export const checkAccessConfig = () => {
+  const tokens = parseNcoreTokens(process.env.NCORE_TOKENS);
+  if (!tokens.length) {
+    throw new Error("NCORE_TOKENS is empty: set at least one access token, the addon only works with a token");
+  }
+
   if (!getAdminCredentials()) {
     console.warn("ADMIN_USER or ADMIN_PASSWORD is not set, the configuration page is open to everyone");
   }
 
-  const tokens = parseNcoreTokens(process.env.NCORE_TOKENS);
-  if (isAccessTokenRequired()) {
-    console.log(`Access tokens are required, ${tokens.length} token(s) configured`);
-    if (!tokens.length) {
-      console.warn("REQUIRE_ACCESS_TOKEN is true but NCORE_TOKENS is empty, nobody can use the addon from Stremio");
-    }
-  } else {
-    console.log(`Access tokens are optional (REQUIRE_ACCESS_TOKEN is not true), ${tokens.length} token(s) configured`);
-  }
+  console.log(`${tokens.length} access token(s) configured`);
 
   // Maps the ids in the stream logs to the entries of NCORE_TOKENS, in their order.
   tokens.forEach((token, index) => {

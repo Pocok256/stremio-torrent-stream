@@ -4,18 +4,16 @@ import type { AdminCredentials } from "./admin-auth.js";
 // Stream URLs handed to Stremio carry the torrent link encrypted, so private tracker
 // download keys (e.g. nCore's `key=` parameter) never appear in player requests.
 //
-// Formats, both AES-256-GCM with keys derived from STREAM_URL_SECRET:
-// - "e2." + base64url(iv | ciphertext | tag): the plaintext starts with the id of the
-//   access token (or admin login) the link was issued for, so removing the token also
-//   disables its links. The id is an HMAC, the token itself is not in the link.
-// - "e1." + base64url(iv | ciphertext | tag): link without owner (open mode and links
-//   issued before tokens were bound). Its keys and layout must not change, links that
-//   are already in use depend on them.
+// Format: "e2." + base64url(iv | ciphertext | tag), AES-256-GCM with keys derived from
+// STREAM_URL_SECRET. The plaintext starts with the id of the access token (or admin
+// login) the link was issued for, so removing the token also disables its links. The id
+// is an HMAC, the token itself is not in the link. The keys and the layout must not
+// change: links that are already in use (e.g. "Continue watching") depend on them.
 // The IV is derived from the plaintext (HMAC), so the same input always gives the same
 // URL; that only reveals whether two URLs point to the same torrent for the same owner.
+// Older formats (raw torrent links and "e1." links without owner) are not accepted.
 
-const V1_PREFIX = "e1.";
-const V2_PREFIX = "e2.";
+const PREFIX = "e2.";
 const IV_LENGTH = 12;
 const TAG_LENGTH = 16;
 const OWNER_ID_LENGTH = 16;
@@ -24,14 +22,13 @@ export type StreamOwner = { token: string } | { admin: AdminCredentials };
 
 export interface DecodedTorrentRef {
   uri: string;
-  kind: "raw" | "e1" | "e2";
-  ownerId?: Uint8Array;
+  ownerId: Uint8Array;
 }
 
 // Plain Uint8Array copies keep the crypto calls compatible with the installed Node typings.
 const bytes = (data: ArrayBuffer | ArrayLike<number>) => new Uint8Array(data);
 const utf8 = (value: string) => new TextEncoder().encode(value);
-const V2_AAD = utf8("e2");
+const AAD = utf8("e2");
 
 const join = (...parts: Uint8Array[]) => {
   const out = new Uint8Array(parts.reduce((sum, part) => sum + part.length, 0));
@@ -52,23 +49,24 @@ const loadSecret = () => {
   return crypto.randomBytes(32).toString("hex");
 };
 
-let keys:
-  | { v1Enc: Uint8Array; v1Iv: Uint8Array; v2Enc: Uint8Array; v2Iv: Uint8Array; owner: Uint8Array }
-  | undefined;
+let keys: { enc: Uint8Array; iv: Uint8Array; owner: Uint8Array } | undefined;
 
 const getKeys = () => {
   if (!keys) {
     const secret = loadSecret();
     const derive = (info: string) => bytes(crypto.hkdfSync("sha256", secret, "", info, 32));
     keys = {
-      v1Enc: derive("stream-url-enc"),
-      v1Iv: derive("stream-url-iv"),
-      v2Enc: derive("stream-url-v2-enc"),
-      v2Iv: derive("stream-url-v2-iv"),
+      enc: derive("stream-url-v2-enc"),
+      iv: derive("stream-url-v2-iv"),
       owner: derive("stream-url-owner"),
     };
   }
   return keys;
+};
+
+/** Derives the keys at startup, so a missing STREAM_URL_SECRET is reported right away. */
+export const initStreamRefKeys = () => {
+  getKeys();
 };
 
 const hmac = (key: Uint8Array, data: Uint8Array | string) =>
@@ -118,35 +116,27 @@ const ownerIdFor = (owner: StreamOwner) => {
   return hmac(getKeys().owner, secret).subarray(0, OWNER_ID_LENGTH);
 };
 
-/** Encrypts a torrent link for a stream URL, bound to `owner` when given. */
-export const encodeTorrentRef = (uri: string, owner?: StreamOwner) => {
-  const { v1Enc, v1Iv, v2Enc, v2Iv } = getKeys();
-  if (!owner) return encrypt(V1_PREFIX, v1Enc, v1Iv, utf8(uri));
-  return encrypt(V2_PREFIX, v2Enc, v2Iv, join(ownerIdFor(owner), utf8(uri)), V2_AAD);
+/** Encrypts a torrent link for a stream URL, bound to `owner`. */
+export const encodeTorrentRef = (uri: string, owner: StreamOwner) => {
+  const { enc, iv } = getKeys();
+  return encrypt(PREFIX, enc, iv, join(ownerIdFor(owner), utf8(uri)), AAD);
 };
 
 /**
- * Returns the torrent link of a reference from a stream URL. References without a
- * prefix are raw links from older URLs. Returns undefined for references that were
- * tampered with or encrypted with a different secret.
+ * Returns the torrent link and the owner id of a reference from a stream URL, or
+ * undefined for references that were tampered with, encrypted with a different secret
+ * or use an older format.
  */
 export const decodeTorrentRef = (ref: string): DecodedTorrentRef | undefined => {
-  if (ref.startsWith(V2_PREFIX)) {
-    const plain = decrypt(ref.slice(V2_PREFIX.length), getKeys().v2Enc, OWNER_ID_LENGTH + 1, V2_AAD);
-    if (!plain) return undefined;
-    return {
-      kind: "e2",
-      ownerId: plain.slice(0, OWNER_ID_LENGTH),
-      uri: new TextDecoder().decode(plain.subarray(OWNER_ID_LENGTH)),
-    };
-  }
+  if (!ref.startsWith(PREFIX)) return undefined;
 
-  if (ref.startsWith(V1_PREFIX)) {
-    const plain = decrypt(ref.slice(V1_PREFIX.length), getKeys().v1Enc, 1);
-    return plain ? { kind: "e1", uri: new TextDecoder().decode(plain) } : undefined;
-  }
+  const plain = decrypt(ref.slice(PREFIX.length), getKeys().enc, OWNER_ID_LENGTH + 1, AAD);
+  if (!plain) return undefined;
 
-  return { kind: "raw", uri: ref };
+  return {
+    ownerId: plain.slice(0, OWNER_ID_LENGTH),
+    uri: new TextDecoder().decode(plain.subarray(OWNER_ID_LENGTH)),
+  };
 };
 
 /** The owner a link owner id belongs to, if any of `owners` (constant time per owner). */
@@ -172,9 +162,7 @@ export const ownerIdFingerprint = (ownerId: Uint8Array) =>
 
 export const ownerFingerprint = (owner: StreamOwner) => ownerIdFingerprint(ownerIdFor(owner));
 
-// Masks private tracker keys in a torrent link before it is sent to error reporting,
-// including keys inside percent-encoded tracker URLs of magnet links.
+// Masks private tracker keys (e.g. nCore's `key=`) in a torrent link before it is logged
+// or sent to error reporting.
 export const redactTorrentUri = (uri: string) =>
-  uri
-    .replace(/([?&](?:key|passkey|apikey|token|torrent_pass)=)[^&]*/gi, "$1***")
-    .replace(/((?:%3F|%26)(?:key|passkey|apikey|token|torrent_pass)%3D)[^&%]*/gi, "$1***");
+  uri.replace(/([?&](?:key|passkey|apikey|token|torrent_pass)=)[^&]*/gi, "$1***");

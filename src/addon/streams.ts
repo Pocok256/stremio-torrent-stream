@@ -1,16 +1,17 @@
 import { Request } from "express";
 import Stremio from "stremio-addon-sdk";
 import {
-  TorrentCategory,
-  TorrentSearchResult,
-  TorrentSource,
+  countCachedTorrentInfos,
+  getTitles,
+  getTorrentInfo,
   searchTorrents,
-} from "../torrent/search.js";
-import { getTorrentInfo } from "../torrent/webtorrent.js";
-import { getValidToken, isAccessTokenRequired } from "../utils/access.js";
+} from "../search/client.js";
+import type { TorrentCategory, TorrentSearchResult } from "../torrent/search.js";
+import type { TorrentInfo } from "../torrent/torrent-info.js";
+import { describeToken, getValidToken } from "../utils/access.js";
+import { getErrorMessage } from "../utils/error.js";
 import { encodeTorrentRef, StreamOwner } from "../utils/stream-ref.js";
 import { getReadableSize, isSubtitleFile, isVideoFile } from "../utils/file.js";
-import { getTitles } from "../utils/imdb.js";
 import { guessLanguage } from "../utils/language.js";
 import { guessQuality } from "../utils/quality.js";
 import { captureException } from "../utils/sentry.js";
@@ -20,19 +21,7 @@ interface HandlerArgs {
   type: string;
   id: string;
   config?: {
-    enableJackett: string;
-    jackettUrl: string;
-    jackettKey: string;
-    enableNcore: string;
     nCoreToken: string;
-    nCoreUser: string;
-    nCorePassword: string;
-    enableInsane: string;
-    insaneUser: string;
-    insanePassword: string;
-    enableItorrent: string;
-    enableYts: string;
-    enableEztv: string;
     searchByTitle: string;
     disableHdr: string;
     disableHevc: string;
@@ -50,79 +39,50 @@ export const streamHandler = async ({
   req,
 }: HandlerArgs) => {
   const accessToken = getValidToken(config.nCoreToken);
-  if (isAccessTokenRequired() && !accessToken) {
+  if (!accessToken) {
     console.warn("Rejected stream list request without a valid access token");
     return { streams: [] };
   }
   // Stream links are bound to the token, so removing the token disables them.
-  const owner: StreamOwner | undefined = accessToken ? { token: accessToken } : undefined;
-
-  let torrents: TorrentSearchResult[] = [];
+  const owner: StreamOwner = { token: accessToken };
+  const started = Date.now();
 
   const categories: TorrentCategory[] = [];
   if (type === "movie") categories.push("movie");
   if (type === "series") categories.push("show");
 
-  const sources: TorrentSource[] = [];
-  if (config.enableJackett === "on") sources.push("jackett");
-  if (config.enableNcore === "on") sources.push("ncore");
-  if (config.enableInsane === "on") sources.push("insane");
-  if (config.enableItorrent === "on") sources.push("itorrent");
-  if (config.enableYts === "on") sources.push("yts");
-  if (config.enableEztv === "on") sources.push("eztv");
-
   const [imdbId, season, episode] = id.split(":");
 
-  const queries = [imdbId];
-  if (config.searchByTitle === "on") queries.push(...(await getTitles(imdbId)));
-
-  torrents = (
-    await Promise.allSettled(
-      queries.map((query) =>
-        searchTorrents(query, {
-          categories,
-          sources,
-          jackett: {
-            url: config.jackettUrl,
-            apiKey: config.jackettKey,
-          },
-          ncore: {
-            token: config.nCoreToken,
-            user: config.nCoreUser,
-            password: config.nCorePassword,
-          },
-          insane: {
-            user: config.insaneUser,
-            password: config.insanePassword,
-          },
-        })
-      )
-    )
-  ).flatMap((result, index) => {
-    if (result.status === "fulfilled") {
-      return result.value;
-    }
-
-    captureException(result.reason, {
-      tags: {
-        area: "addon",
-        operation: "search",
-      },
-      extra: {
-        imdbId,
-        query: queries[index],
-        type,
-      },
+  const search = (query: string) =>
+    searchTorrents(query, { categories }).catch((error) => {
+      console.error(`Search failed for ${query}: ${getErrorMessage(error)}`);
+      captureException(error, {
+        tags: {
+          area: "addon",
+          operation: "search",
+        },
+        extra: {
+          imdbId,
+          query,
+          type,
+        },
+      });
+      return [] as TorrentSearchResult[];
     });
 
-    return [];
-  });
+  // The IMDb id search starts right away, the title searches once the titles are known.
+  const [idResults, titleResults] = await Promise.all([
+    search(imdbId),
+    config.searchByTitle === "on"
+      ? getTitles(imdbId)
+          .catch(() => [] as string[])
+          .then((titles) => Promise.all(titles.map(search)))
+      : Promise.resolve([] as TorrentSearchResult[][]),
+  ]);
+  const searchTime = Date.now() - started;
 
-  torrents = dedupeTorrents(torrents);
-
-  torrents = torrents.filter((torrent) => {
+  const torrents = dedupeTorrents([...idResults, ...titleResults.flat()]).filter((torrent) => {
     if (!torrent.seeds) return false;
-    if (torrent.category?.includes("DVD")) return false;
     if (!isAllowedFormat(config, torrent.name)) return false;
     if (!isAllowedQuality(config, guessQuality(torrent.name).quality))
       return false;
@@ -137,31 +97,33 @@ export const streamHandler = async ({
     return true;
   });
 
-  let streams = (
-    await Promise.allSettled(
-      torrents.map((torrent) =>
-        getStreamsFromTorrent(req, torrent, season, episode, owner)
-      )
-    )
-  ).flatMap((result, index) => {
-    if (result.status === "fulfilled") {
-      return result.value;
+  const infoStarted = Date.now();
+  const cachedInfos = await countCachedTorrentInfos(torrents.map((torrent) => torrent.torrent));
+  const infos = await Promise.all(torrents.map((torrent) => getTorrentInfo(torrent.torrent)));
+  const infoTime = Date.now() - infoStarted;
+  const failedInfos = infos.filter((info) => !info).length;
+
+  let streams = torrents.flatMap((torrent, index) => {
+    const info = infos[index];
+    if (!info) return [];
+
+    try {
+      return getStreamsFromTorrent(req, torrent, info, owner, season, episode);
+    } catch (error) {
+      captureException(error, {
+        tags: {
+          area: "addon",
+          operation: "stream-build",
+        },
+        extra: {
+          imdbId,
+          torrent: torrent.name,
+          season,
+          episode,
+        },
+      });
+      return [];
     }
-
-    captureException(result.reason, {
-      tags: {
-        area: "addon",
-        operation: "stream-build",
-      },
-      extra: {
-        imdbId,
-        torrent: torrents[index]?.name,
-        season,
-        episode,
-      },
-    });
-
-    return [];
   });
 
   streams = streams.filter((stream) => {
@@ -171,6 +133,12 @@ export const streamHandler = async ({
   });
 
   streams.sort((a, b) => b.score - a.score);
+
+  console.log(
+    `Stream list ${type} ${id}: ${streams.length} stream(s) from ${torrents.length} torrent(s) | ` +
+      `search ${searchTime} ms | info ${infoTime} ms (${cachedInfos} cached, ${failedInfos} failed) | ` +
+      `total ${Date.now() - started} ms [${describeToken(accessToken)}]`
+  );
 
   return { streams: streams.map((stream) => stream.stream) };
 };
@@ -183,27 +151,20 @@ const dedupeTorrents = (torrents: TorrentSearchResult[]) => {
   return [...map.values()];
 };
 
-export const getStreamsFromTorrent = async (
+export const getStreamsFromTorrent = (
   req: Request,
   torrent: TorrentSearchResult,
+  torrentInfo: TorrentInfo,
+  owner: StreamOwner,
   season?: string,
-  episode?: string,
-  owner?: StreamOwner
-): Promise<
-  {
-    stream: Stremio.Stream;
-    torrentName: string;
-    fileName: string;
-    quality: string;
-    score: number;
-  }[]
-> => {
-  const uri = torrent.torrent || torrent.magnet;
-  if (!uri) return [];
-
-  const torrentInfo = await getTorrentInfo(uri);
-  if (!torrentInfo) return [];
-
+  episode?: string
+): {
+  stream: Stremio.Stream;
+  torrentName: string;
+  fileName: string;
+  quality: string;
+  score: number;
+}[] => {
   let videos = torrentInfo.files.filter((file) => isVideoFile(file.name));
 
   if (season && episode) {
@@ -223,6 +184,11 @@ export const getStreamsFromTorrent = async (
   const torrentQuality = guessQuality(torrent.name);
   const language = guessLanguage(torrent.name, torrent.category);
 
+  const streamEndpoint = `${req.protocol}://${req.get("host")}/stream`;
+
+  // The torrent link contains the tracker's download key, so it is encrypted.
+  const torrentRef = encodeTorrentRef(torrent.torrent, owner);
+
   // @ts-ignore
   return videos.map((file) => {
     const fileQuality = guessQuality(file.name);
@@ -239,11 +205,6 @@ export const getStreamsFromTorrent = async (
       ].join(" "),
       [`🔊 ${language}`, `⚙️ ${torrent.tracker}`].join(" "),
     ].join("\n");
-
-    const streamEndpoint = `${req.protocol}://${req.get("host")}/stream`;
-
-    // The torrent link may contain a private tracker key, so it is encrypted.
-    const torrentRef = encodeTorrentRef(uri, owner);
 
     const url = [
       streamEndpoint,

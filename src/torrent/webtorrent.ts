@@ -1,29 +1,18 @@
 import fs from "fs-extra";
-import MemoryStore from "memory-chunk-store";
 import os from "os";
 import path from "path";
 import WebTorrent, { Torrent } from "webtorrent";
+import type { FileInfo, TorrentInfo } from "./torrent-info.js";
+import { getTorrentFile, getTorrentInfo } from "../search/client.js";
+import { getErrorMessage } from "../utils/error.js";
 import { getReadableDuration, getReadableSize } from "../utils/file.js";
+import { describeEventLoopDelay, getEventLoopDelay } from "../utils/metrics.js";
 import { captureException } from "../utils/sentry.js";
 import { redactTorrentUri } from "../utils/stream-ref.js";
-
-interface FileInfo {
-  name: string;
-  path: string;
-  size: number;
-  url?: string;
-}
 
 interface ActiveFileInfo extends FileInfo {
   progress: number;
   downloaded: number;
-}
-
-export interface TorrentInfo {
-  name: string;
-  infoHash: string;
-  size: number;
-  files: FileInfo[];
 }
 
 interface ActiveTorrentInfo extends TorrentInfo {
@@ -85,10 +74,6 @@ const ENABLE_UTP = process.env.ENABLE_UTP !== "false";
 // Minimum time (ms) between file progress checks; file.progress iterates every piece.
 const PROGRESS_CHECK_INTERVAL = 1000;
 
-const infoClient = new WebTorrent({
-  // @ts-ignore
-  utp: ENABLE_UTP,
-});
 const streamClient = new WebTorrent({
   // @ts-ignore
   downloadLimit: DOWNLOAD_SPEED_LIMIT,
@@ -138,32 +123,6 @@ streamClient.on("error", (error) => {
   }
 });
 
-infoClient.on("error", (error) => {
-  if (typeof error === "string") {
-    console.error(`Error: ${error}`);
-    captureException(new Error(error), {
-      tags: {
-        area: "webtorrent",
-        client: "info",
-      },
-    });
-  } else {
-    console.error(`Error: ${error.message}`);
-    captureException(error, {
-      tags: {
-        area: "webtorrent",
-        client: "info",
-      },
-    });
-  }
-});
-
-const getErrorMessage = (error: unknown) => {
-  if (typeof error === "string") return error;
-  if (error instanceof Error) return error.message;
-  return "Unknown error";
-};
-
 const destroyTorrent = (torrent: Torrent | undefined) => {
   if (!torrent) return;
 
@@ -190,7 +149,8 @@ const reportSeedingTorrents = () => {
   console.info(
     `Seeding report: ${seedingTorrents.length} seeding / ` +
       `${streamClient.torrents.length} active torrent(s) | ` +
-      `memory RSS ${getReadableSize(memory.rss)}, heap ${getReadableSize(memory.heapUsed)}`
+      `memory RSS ${getReadableSize(memory.rss)}, heap ${getReadableSize(memory.heapUsed)} | ` +
+      describeEventLoopDelay()
   );
 
   for (const torrent of seedingTorrents) {
@@ -216,6 +176,8 @@ seedReportTimer.unref();
 export const getStats = () => ({
   uptime: getReadableDuration(Date.now() - launchTime),
   openStreams: [...openStreams.values()].reduce((a, b) => a + b, 0),
+  // How late (ms) the shared event loop runs; high values slow down every request.
+  eventLoopDelay: getEventLoopDelay(),
   downloadSpeed: streamClient.downloadSpeed,
   uploadSpeed: streamClient.uploadSpeed,
   activeTorrents: streamClient.torrents.map<ActiveTorrentInfo>((torrent) => ({
@@ -241,99 +203,158 @@ export const getStats = () => ({
 
 const pendingTorrents = new Map<string, Promise<Torrent | undefined>>();
 
-const getExistingTorrent = async (uri: string) => {
+// By info hash: WebTorrent's get() can't find a torrent by its http(s) link.
+const getExistingTorrent = async (infoHash: string) => {
   try {
-    return (await streamClient.get(uri)) || undefined;
+    return (await streamClient.get(infoHash)) || undefined;
   } catch {
     return undefined;
   }
 };
 
-// `requester` says in the logs who started a download, e.g. "token 3f9a1c2b".
+const findTorrent = (infoHash: string) =>
+  streamClient.torrents.find((torrent) => torrent.infoHash === infoHash);
+
+// A torrent that another request added a moment ago may still be loading.
+const whenReady = (torrent: Torrent) =>
+  torrent.ready
+    ? Promise.resolve(torrent)
+    : new Promise<Torrent | undefined>((resolve) => {
+        const onReady = () => {
+          clearTimeout(timeout);
+          resolve(torrent);
+        };
+        const timeout = setTimeout(() => {
+          torrent.removeListener("ready", onReady);
+          resolve(undefined);
+        }, TORRENT_TIMEOUT);
+        torrent.once("ready", onReady);
+      });
+
+const addTorrent = (uri: string, torrentFile: Uint8Array, requester: string) =>
+  new Promise<Torrent | undefined>((resolve) => {
+    let settled = false;
+    let timeout: NodeJS.Timeout | undefined;
+    let addedTorrent: Torrent | undefined;
+
+    const settle = (value: Torrent | undefined) => {
+      if (settled) return;
+      settled = true;
+      if (timeout) clearTimeout(timeout);
+      addedTorrent?.removeListener("error", onError);
+      resolve(value);
+    };
+
+    const onError = (error: unknown) => {
+      if (settled) return;
+
+      const message = getErrorMessage(error);
+      // WebTorrent passes the torrent that is already there to the add callback.
+      if (message.startsWith("Cannot add duplicate torrent")) return;
+
+      console.error(`Failed to add torrent: ${message}`);
+      captureException(error, {
+        tags: {
+          area: "webtorrent",
+          operation: "add",
+        },
+        extra: {
+          uri: redactTorrentUri(uri),
+        },
+      });
+      settle(undefined);
+      destroyTorrent(addedTorrent);
+    };
+
+    try {
+      addedTorrent = streamClient.add(
+        Buffer.from(torrentFile.buffer, torrentFile.byteOffset, torrentFile.byteLength),
+        {
+          path: DOWNLOAD_DIR,
+          destroyStoreOnDestroy: !KEEP_DOWNLOADED_FILES,
+          // @ts-ignore
+          deselect: true,
+        },
+        (torrent) => {
+          if (torrent !== addedTorrent) {
+            // A duplicate (another link of the same torrent, added at the same time):
+            // WebTorrent passes the torrent that is already there, which may still be
+            // loading. Nothing is added here, so only waiting for it is left.
+            if (timeout) clearTimeout(timeout);
+            void whenReady(torrent).then(settle);
+            return;
+          }
+
+          console.log(`Added torrent: ${torrent.name || torrent.infoHash} [${requester}]`);
+          settle(torrent);
+        }
+      );
+    } catch (error) {
+      console.error(`Failed to add torrent: ${getErrorMessage(error)}`);
+      captureException(error, {
+        tags: {
+          area: "webtorrent",
+          operation: "add",
+        },
+        extra: {
+          uri: redactTorrentUri(uri),
+        },
+      });
+      settle(undefined);
+      return;
+    }
+
+    addedTorrent.once("error", onError);
+
+    timeout = setTimeout(() => {
+      settle(undefined);
+      destroyTorrent(addedTorrent);
+    }, TORRENT_TIMEOUT);
+
+    if (settled) clearTimeout(timeout);
+  });
+
+/**
+ * The torrent of a link, added to the stream client if needed. Every range request of a
+ * player comes here: a torrent that is already added is found by the info hash from the
+ * cached metadata, without downloading anything. `requester` says in the logs who
+ * started a download, e.g. "token 3f9a1c2b".
+ */
 export const getOrAddTorrent = async (uri: string, requester = "no token") => {
   const pendingTorrent = pendingTorrents.get(uri);
   if (pendingTorrent) return pendingTorrent;
 
   const torrentPromise = (async () => {
-    const existingTorrent = await getExistingTorrent(uri);
-    if (existingTorrent) return existingTorrent;
+    // A stream is started on purpose, so a recent failure (e.g. nCore was slow a minute
+    // ago) is tried again instead of refusing the stream for minutes.
+    const info = await getTorrentInfo(uri, { retryFailed: true });
+    if (!info) return undefined;
 
-    return await new Promise<Torrent | undefined>((resolve) => {
-      let settled = false;
-      let timeout: NodeJS.Timeout | undefined;
-      let addedTorrent: Torrent | undefined;
+    const existingTorrent = findTorrent(info.infoHash);
+    if (existingTorrent) return whenReady(existingTorrent);
 
-      const settle = (value: Torrent | undefined) => {
-        if (settled) return;
-        settled = true;
-        if (timeout) clearTimeout(timeout);
-        addedTorrent?.removeListener("error", onError);
-        resolve(value);
-      };
+    let torrentFile: Uint8Array;
+    try {
+      torrentFile = await getTorrentFile(uri);
+    } catch (error) {
+      console.error(`Failed to add torrent: ${getErrorMessage(error)}`);
+      captureException(error, {
+        tags: {
+          area: "webtorrent",
+          operation: "add",
+        },
+        extra: {
+          uri: redactTorrentUri(uri),
+        },
+      });
+      return undefined;
+    }
 
-      const onError = (error: unknown) => {
-        if (settled) return;
+    // Another request may have added it while the file was downloading.
+    const addedMeanwhile = findTorrent(info.infoHash);
+    if (addedMeanwhile) return whenReady(addedMeanwhile);
 
-        const message = getErrorMessage(error);
-        if (message.startsWith("Cannot add duplicate torrent")) {
-          void getExistingTorrent(uri).then((torrent) => {
-            settle(torrent);
-          });
-          return;
-        }
-
-        console.error(`Failed to add torrent: ${message}`);
-        captureException(error, {
-          tags: {
-            area: "webtorrent",
-            operation: "add",
-          },
-          extra: {
-            uri: redactTorrentUri(uri),
-          },
-        });
-        settle(undefined);
-        destroyTorrent(addedTorrent);
-      };
-
-      try {
-        addedTorrent = streamClient.add(
-          uri,
-          {
-            path: DOWNLOAD_DIR,
-            destroyStoreOnDestroy: !KEEP_DOWNLOADED_FILES,
-            // @ts-ignore
-            deselect: true,
-          },
-          (torrent) => {
-            console.log(`Added torrent: ${torrent.name || torrent.infoHash} [${requester}]`);
-            settle(torrent);
-          }
-        );
-      } catch (error) {
-        console.error(`Failed to add torrent: ${getErrorMessage(error)}`);
-        captureException(error, {
-          tags: {
-            area: "webtorrent",
-            operation: "add",
-          },
-          extra: {
-            uri: redactTorrentUri(uri),
-          },
-        });
-        settle(undefined);
-        return;
-      }
-
-      addedTorrent.once("error", onError);
-
-      timeout = setTimeout(() => {
-        settle(undefined);
-        destroyTorrent(addedTorrent);
-      }, TORRENT_TIMEOUT);
-
-      if (settled) clearTimeout(timeout);
-    });
+    return await addTorrent(uri, torrentFile, requester);
   })();
 
   pendingTorrents.set(uri, torrentPromise);
@@ -349,102 +370,6 @@ export const getOrAddTorrent = async (uri: string, requester = "no token") => {
 
 export const getFile = (torrent: Torrent, path: string) =>
   torrent.files.find((file) => file.path === path);
-
-export const getTorrentInfo = async (uri: string) => {
-  const getInfo = (torrent: Torrent): TorrentInfo => ({
-    name: torrent.name,
-    infoHash: torrent.infoHash,
-    size: torrent.length,
-    files: torrent.files.map((file) => ({
-      name: file.name,
-      path: file.path,
-      size: file.length,
-    })),
-  });
-
-  return await new Promise<TorrentInfo | undefined>((resolve) => {
-    let settled = false;
-    let timeout: NodeJS.Timeout | undefined;
-    let torrent: Torrent | undefined;
-
-    const settle = (value: TorrentInfo | undefined) => {
-      if (settled) return;
-      settled = true;
-      if (timeout) clearTimeout(timeout);
-      torrent?.removeListener("error", onError);
-      resolve(value);
-    };
-
-    const onError = (error: unknown) => {
-      console.error(`Failed to fetch torrent info: ${getErrorMessage(error)}`);
-      captureException(error, {
-        tags: {
-          area: "webtorrent",
-          operation: "info",
-        },
-        extra: {
-          uri: redactTorrentUri(uri),
-        },
-      });
-      settle(undefined);
-      destroyTorrent(torrent);
-    };
-
-    try {
-      torrent = infoClient.add(
-        uri,
-        { store: MemoryStore, destroyStoreOnDestroy: true },
-        (nextTorrent) => {
-          torrent = nextTorrent;
-
-          try {
-            const info = getInfo(nextTorrent);
-            console.log(`Fetched info: ${info.name}`);
-            settle(info);
-          } catch (error) {
-            console.error(
-              `Failed to read torrent info: ${getErrorMessage(error)}`
-            );
-            captureException(error, {
-              tags: {
-                area: "webtorrent",
-                operation: "read-info",
-              },
-              extra: {
-                uri: redactTorrentUri(uri),
-              },
-            });
-            settle(undefined);
-          }
-
-          destroyTorrent(nextTorrent);
-        }
-      );
-    } catch (error) {
-      console.error(`Failed to fetch torrent info: ${getErrorMessage(error)}`);
-      captureException(error, {
-        tags: {
-          area: "webtorrent",
-          operation: "info",
-        },
-        extra: {
-          uri: redactTorrentUri(uri),
-        },
-      });
-      settle(undefined);
-      return;
-    }
-
-    torrent.once("error", onError);
-
-    timeout = setTimeout(() => {
-      settle(undefined);
-      destroyTorrent(torrent);
-    }, TORRENT_TIMEOUT);
-
-    if (settled) clearTimeout(timeout);
-  });
-};
 
 const timeouts = new Map<string, NodeJS.Timeout>();
 const openStreams = new Map<string, number>();

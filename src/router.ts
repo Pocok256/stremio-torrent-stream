@@ -1,10 +1,10 @@
 import { NextFunction, Request, Response, Router } from "express";
-import { searchTorrents, TorrentSearchOptions } from "./torrent/search.js";
+import { getTorrentInfo, searchTorrents } from "./search/client.js";
+import { parseSearchOptions, toApiSearchResult } from "./torrent/search-api.js";
 import {
   getFile,
   getOrAddTorrent,
   getStats,
-  getTorrentInfo,
   streamClosed,
   streamOpened,
   streamRequestAborted,
@@ -33,65 +33,70 @@ const asyncRoute = (handler: AsyncRouteHandler) =>
     void Promise.resolve(handler(req, res, next)).catch(next);
   };
 
-const getAccess = (res: Response) => res.locals.access as RequestAccess | undefined;
-
-// A token used to authenticate an API request also unlocks the server's tracker accounts.
-const withRequestToken = (options: TorrentSearchOptions | undefined, res: Response) => {
-  const token = getAccess(res)?.token;
-  if (!token || options?.ncore?.token) return options;
-  return { ...options, ncore: { ...options?.ncore, token } };
-};
+// The token or admin login of a REST API request; requireApiAccess makes sure there is one.
+const getOwner = (res: Response) =>
+  getRequestOwner(res.locals.access as RequestAccess | undefined);
 
 router.get("/stats", requireApiAccess, (req, res) => {
   const stats = getStats();
   res.json(stats);
 });
 
+// The results carry a reference (for /torrent/:ref) instead of the download link, which
+// contains the server account's download key.
+const sendSearchResults = async (res: Response, query: string, body?: unknown) => {
+  const owner = getOwner(res);
+  if (!owner) return res.status(401).send("A valid access token is required");
+
+  const torrents = await searchTorrents(query, parseSearchOptions(body));
+  res.json(torrents.map((torrent) => toApiSearchResult(torrent, owner)));
+};
+
 router.get("/torrents/:query", requireApiAccess, asyncRoute(async (req, res) => {
-  const { query } = req.params;
-  const torrents = await searchTorrents(query, withRequestToken(undefined, res));
-  res.json(torrents);
+  await sendSearchResults(res, req.params.query);
 }));
 
 router.post("/torrents/:query", requireApiAccess, asyncRoute(async (req, res) => {
-  const { query } = req.params;
-  const options = withRequestToken(req.body, res);
-  const torrents = await searchTorrents(query, options);
-  res.json(torrents);
+  await sendSearchResults(res, req.params.query, req.body);
 }));
 
-router.get("/torrent/:torrentUri", requireApiAccess, asyncRoute(async (req, res) => {
-  const { torrentUri: torrentRef } = req.params;
-  const torrentUri = decodeTorrentRef(torrentRef)?.uri;
-  if (!torrentUri) return res.status(400).send("Invalid torrent reference");
+router.get("/torrent/:torrentRef", requireApiAccess, asyncRoute(async (req, res) => {
+  const owner = getOwner(res);
+  if (!owner) return res.status(401).send("A valid access token is required");
 
-  const torrent = await getTorrentInfo(torrentUri);
+  const ref = decodeTorrentRef(req.params.torrentRef);
+  if (!ref || !isStreamRefAllowed(ref)) return res.status(400).send("Invalid torrent reference");
+
+  const torrent = await getTorrentInfo(ref.uri);
   if (!torrent) return res.status(500).send("Failed to get torrent");
 
   // Links are bound to the token or admin login of this request.
-  const streamRef = encodeTorrentRef(torrentUri, getRequestOwner(getAccess(res)));
+  const streamRef = encodeTorrentRef(ref.uri, owner);
 
-  torrent.files.forEach((file) => {
-    file.url = [
-      `${req.protocol}://${req.get("host")}`,
-      "stream",
-      streamRef,
-      encodeURIComponent(file.path),
-    ].join("/");
+  // The info is shared through the cache, so the links go into a copy.
+  res.json({
+    ...torrent,
+    files: torrent.files.map((file) => ({
+      ...file,
+      url: [
+        `${req.protocol}://${req.get("host")}`,
+        "stream",
+        streamRef,
+        encodeURIComponent(file.path),
+      ].join("/"),
+    })),
   });
-
-  res.json(torrent);
 }));
 
-router.get("/stream/:torrentUri/:filePath", asyncRoute(async (req, res) => {
-  const { torrentUri: torrentRef, filePath } = req.params;
-  // New stream URLs carry an encrypted reference, older ones the raw torrent link.
+router.get("/stream/:torrentRef/:filePath", asyncRoute(async (req, res) => {
+  const { torrentRef, filePath } = req.params;
+  // Stream URLs carry the torrent link encrypted and bound to a token (or the admin login).
   const ref = decodeTorrentRef(torrentRef);
   if (!ref) return res.status(404).send("Unknown torrent reference");
   // Who the link belongs to, for the logs (a token id, never the token itself).
   const requester = describeStreamRef(ref);
   if (!isStreamRefAllowed(ref)) {
-    console.warn(`Rejected stream link (${ref.kind}) [${requester}]: access token missing or revoked`);
+    console.warn(`Rejected stream link [${requester}]: access token missing or revoked`);
     return res.status(403).send("Access token missing or revoked");
   }
   const torrentUri = ref.uri;

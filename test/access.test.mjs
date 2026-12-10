@@ -9,7 +9,7 @@ const { encodeTorrentRef, decodeTorrentRef, ownerFingerprint } = await import(
   "../dist/utils/stream-ref.js"
 );
 
-const ENV_KEYS = ["NCORE_TOKENS", "ADMIN_USER", "ADMIN_PASSWORD", "REQUIRE_ACCESS_TOKEN"];
+const ENV_KEYS = ["NCORE_TOKENS", "ADMIN_USER", "ADMIN_PASSWORD"];
 
 const withEnv = async (env, fn) => {
   const saved = Object.fromEntries(ENV_KEYS.map((key) => [key, process.env[key]]));
@@ -104,27 +104,8 @@ test("configuration page asks for the admin login when configured", async () => 
   });
 });
 
-test("access token switch", async () => {
-  for (const [value, expected] of [["true", true], [" TRUE ", true], ["false", false], ["1", false], [undefined, false]]) {
-    await withEnv({ REQUIRE_ACCESS_TOKEN: value }, () => {
-      assert.equal(access.isAccessTokenRequired(), expected, String(value));
-    });
-  }
-});
-
-test("REST API is open while tokens are optional, and remembers a valid token", async () => {
-  await withEnv({ ...tokens }, () => {
-    const open = run(access.requireApiAccess, fakeReq());
-    assert.equal(open.passed, true);
-    assert.deepEqual(open.res.locals.access, { token: undefined, admin: false });
-
-    const withToken = run(access.requireApiAccess, fakeReq({ query: { token: "token-anna" } }));
-    assert.equal(withToken.res.locals.access.token, "token-anna");
-  });
-});
-
-test("REST API needs a token or the admin login when tokens are required", async () => {
-  await withEnv({ ...tokens, ...adminEnv, REQUIRE_ACCESS_TOKEN: "true" }, () => {
+test("REST API needs a token or the admin login", async () => {
+  await withEnv({ ...tokens, ...adminEnv }, () => {
     const denied = run(access.requireApiAccess, fakeReq());
     assert.equal(denied.passed, false);
     assert.equal(denied.res.statusCode, 401);
@@ -145,7 +126,7 @@ test("REST API needs a token or the admin login when tokens are required", async
     assert.equal(adminLogin.res.locals.access.admin, true);
   });
 
-  await withEnv({ ...tokens, REQUIRE_ACCESS_TOKEN: "true" }, () => {
+  await withEnv({ ...tokens }, () => {
     const denied = run(access.requireApiAccess, fakeReq());
     assert.equal(denied.res.statusCode, 401);
     assert.equal(denied.res.headers["www-authenticate"], undefined);
@@ -163,16 +144,7 @@ test("stream link owner of a REST API request", async () => {
   });
 });
 
-test("stream links: every link works while tokens are optional", async () => {
-  const raw = decodeTorrentRef("magnet:?xt=urn:btih:abc");
-  const e1 = decodeTorrentRef(encodeTorrentRef("magnet:?xt=urn:btih:abc"));
-  const revoked = decodeTorrentRef(encodeTorrentRef("magnet:?xt=urn:btih:abc", { token: "gone" }));
-  await withEnv({ ...tokens }, () => {
-    for (const ref of [raw, e1, revoked]) assert.equal(access.isStreamRefAllowed(ref), true);
-  });
-});
-
-test("stream links: only links of current tokens or the admin work when tokens are required", async () => {
+test("stream links: only links of current tokens or the admin work", async () => {
   const uri = "magnet:?xt=urn:btih:abc";
   const anna = decodeTorrentRef(encodeTorrentRef(uri, { token: "token-anna" }));
   const peter = decodeTorrentRef(encodeTorrentRef(uri, { token: "token-peter" }));
@@ -180,9 +152,7 @@ test("stream links: only links of current tokens or the admin work when tokens a
     encodeTorrentRef(uri, { admin: { user: "admin", password: "admin-pass" } })
   );
 
-  await withEnv({ ...tokens, ...adminEnv, REQUIRE_ACCESS_TOKEN: "true" }, () => {
-    assert.equal(access.isStreamRefAllowed(decodeTorrentRef(uri)), false);
-    assert.equal(access.isStreamRefAllowed(decodeTorrentRef(encodeTorrentRef(uri))), false);
+  await withEnv({ ...tokens, ...adminEnv }, () => {
     assert.equal(access.isStreamRefAllowed(anna), true);
     assert.equal(access.isStreamRefAllowed(peter), true);
     assert.equal(access.isStreamRefAllowed(adminLink), true);
@@ -190,7 +160,7 @@ test("stream links: only links of current tokens or the admin work when tokens a
 
   // Removing Anna's token and changing the admin password disables their links.
   await withEnv(
-    { NCORE_TOKENS: "token-peter", ADMIN_USER: "admin", ADMIN_PASSWORD: "new-pass", REQUIRE_ACCESS_TOKEN: "true" },
+    { NCORE_TOKENS: "token-peter", ADMIN_USER: "admin", ADMIN_PASSWORD: "new-pass" },
     () => {
       assert.equal(access.isStreamRefAllowed(anna), false);
       assert.equal(access.isStreamRefAllowed(peter), true);
@@ -216,8 +186,6 @@ test("log labels name the token id, the admin or nobody, never the token", async
 
     assert.equal(access.describeStreamRef(annaLink), `token ${annaId}`);
     assert.equal(access.describeStreamRef(adminLink), "admin");
-    assert.equal(access.describeStreamRef(decodeTorrentRef(uri)), "no token");
-    assert.equal(access.describeStreamRef(decodeTorrentRef(encodeTorrentRef(uri))), "no token");
   });
 
   // After Anna's token is removed her links still show whose they were.
@@ -235,7 +203,7 @@ test("startup log lists the token ids in NCORE_TOKENS order", async () => {
   const original = { log: console.log, warn: console.warn };
   console.log = console.warn = (line) => lines.push(line);
   try {
-    await withEnv({ ...tokens, ...adminEnv }, () => access.logAccessMode());
+    await withEnv({ ...tokens, ...adminEnv }, () => access.checkAccessConfig());
   } finally {
     Object.assign(console, original);
   }
@@ -243,4 +211,12 @@ test("startup log lists the token ids in NCORE_TOKENS order", async () => {
   assert.ok(lines.includes(`Access token 1/2: ${ownerFingerprint({ token: "token-anna" })}`));
   assert.ok(lines.includes(`Access token 2/2: ${ownerFingerprint({ token: "token-peter" })}`));
   assert.ok(lines.every((line) => !line.includes("token-anna") && !line.includes("token-peter")));
+});
+
+test("startup fails without access tokens", async () => {
+  for (const NCORE_TOKENS of [undefined, "", " , "]) {
+    await withEnv({ NCORE_TOKENS, ...adminEnv }, () => {
+      assert.throws(() => access.checkAccessConfig(), /NCORE_TOKENS is empty/);
+    });
+  }
 });

@@ -12,18 +12,10 @@ services:
       STREAM_URL_SECRET: ${STREAM_URL_SECRET:-}
       ADMIN_USER: ${ADMIN_USER:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
-      REQUIRE_ACCESS_TOKEN: ${REQUIRE_ACCESS_TOKEN:-false}
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
       SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
       SENTRY_PROFILE_SESSION_SAMPLE_RATE: ${SENTRY_PROFILE_SESSION_SAMPLE_RATE:-0}
       SENTRY_ENABLE_LOGS: ${SENTRY_ENABLE_LOGS:-false}
       SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
-    restart: unless-stopped
-
-  jackett:
-    image: lscr.io/linuxserver/jackett:latest
-    container_name: jackett
-    ports:
-      - 9117:9117
     restart: unless-stopped
