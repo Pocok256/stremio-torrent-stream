@@ -105,6 +105,8 @@ To keep the stream list fast while a download is running, the server also reuses
 
 Every stream list request is logged with its timing, e.g. `Stream list movie tt0111161: 12 stream(s) from 9 torrent(s) | search 820 ms | info 310 ms (6 cached, 0 failed) | total 1131 ms [token 3f9a1c2b]`. `/stats` and the periodic seeding report show the event loop delay: when it stays high (the server logs a warning above 100 ms), the server is too busy, e.g. with downloading, and every request waits.
 
+When several torrents download at the same time, they share `DOWNLOAD_SPEED_LIMIT` equally, and the part a torrent can't use (its peers are slow) goes to the others; a single download gets the whole limit. Without this, the limit is shared per peer, so a torrent with many peers takes most of it from another viewer. Set `SHARE_DOWNLOAD_LIMIT=false` to turn it off.
+
 Timeouts (ms): `NCORE_TIMEOUT` for nCore requests and `TORRENT_FILE_TIMEOUT` for downloading a `.torrent` file (both 10 seconds by default); `TORRENT_TIMEOUT` (5 seconds) for adding a torrent to the stream client.
 
 When you're done with the configuration hit the install button at the bottom, that will redirect you to Stremio where you can finally install the addon. If you've configured everything properly you'll see torrent results populating the stream list for movies and shows. Enjoy streaming!

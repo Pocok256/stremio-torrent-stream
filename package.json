@@ -11,6 +11,7 @@
     "build": "tsc",
     "test:webtorrent-patch": "node --test test/webtorrent-rarity-map.test.mjs test/webtorrent-update.test.mjs",
     "bench:webtorrent": "node --no-warnings bench/webtorrent-update/run.mjs",
+    "bench:bandwidth": "tsc && node --no-warnings bench/bandwidth-sharing/run.mjs",
     "start": "node --no-warnings dist/index.js",
     "dev": "tsc && (tsc --watch --preserveWatchOutput & node --watch-path=dist --no-warnings dist/index.js)",
     "test": "tsc && node --test test/*.test.mjs"

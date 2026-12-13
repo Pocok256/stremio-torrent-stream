@@ -11,8 +11,19 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 const here = path.dirname(new URL(import.meta.url).pathname);
-const work = path.join(os.tmpdir(), "stremio-torrent-stream-bench");
-fs.mkdirSync(work, { recursive: true });
+// A directory of its own, so runs at the same time don't delete each other's files.
+const work = fs.mkdtempSync(path.join(os.tmpdir(), "stremio-torrent-stream-bench-"));
+
+// The first message (the result) of a child process. Stopping before it, with an exit
+// code or a signal, or not starting at all, is an error, so nothing waits forever.
+const firstMessage = (child, name) =>
+  new Promise((resolve, reject) => {
+    child.once("message", resolve);
+    child.once("error", reject);
+    child.once("exit", (code, signal) =>
+      reject(new Error(`${name} stopped (${signal ?? `exit code ${code}`}) before sending its result`))
+    );
+  });
 
 const SEEDERS = Number(process.env.SEEDERS || 30);
 const SIZE_MB = Number(process.env.SIZE_MB || 1024);
@@ -20,29 +31,33 @@ const REPEATS = Number(process.env.REPEATS || 2);
 const VARIANTS = (process.env.VARIANTS || "original,installed").split(",");
 const LIMITS = (process.env.LIMITS || "0,80").split(",").map((mb) => Number(mb) * 1024 * 1024);
 
-const seeders = fork(path.join(here, "seeders.mjs"), [work, String(SEEDERS), String(SIZE_MB)], { serialization: "advanced" });
-const { torrentFile, ports, sourceHash } = await new Promise((resolve) => seeders.once("message", resolve));
-console.log(`${ports.length} seeders, ${SIZE_MB} MB, 4 MB pieces, ${REPEATS} runs per case`);
-
-const leech = (variant, limit, run) => new Promise((resolve, reject) => {
-  const child = fork(path.join(here, "leecher.mjs"), [], { serialization: "advanced" });
-  child.once("message", resolve);
-  child.once("exit", (code) => code && reject(new Error(`leecher exited with ${code}`)));
-  child.send({ torrentFile, ports, variant, limit, sourceHash, dir: path.join(work, `leech-${variant}-${limit}-${run}`) });
-});
-
 const results = [];
-for (const limit of LIMITS) {
-  for (let run = 0; run < REPEATS; run++) {
-    for (const variant of VARIANTS) {
-      const result = await leech(variant, limit, run);
-      results.push(result);
-      console.log(JSON.stringify(result));
+const seeders = fork(path.join(here, "seeders.mjs"), [work, String(SEEDERS), String(SIZE_MB)], { serialization: "advanced" });
+try {
+  const { torrentFile, ports, sourceHash } = await firstMessage(seeders, "seeders");
+  console.log(`${ports.length} seeders, ${SIZE_MB} MB, 4 MB pieces, ${REPEATS} runs per case`);
+
+  const leech = (variant, limit, run) => {
+    const child = fork(path.join(here, "leecher.mjs"), [], { serialization: "advanced" });
+    const finished = firstMessage(child, "leecher");
+    child.send({ torrentFile, ports, variant, limit, sourceHash, dir: path.join(work, `leech-${variant}-${limit}-${run}`) });
+    return finished;
+  };
+
+  for (const limit of LIMITS) {
+    for (let run = 0; run < REPEATS; run++) {
+      for (const variant of VARIANTS) {
+        const result = await leech(variant, limit, run);
+        results.push(result);
+        console.log(JSON.stringify(result));
+      }
     }
   }
+} finally {
+  // Also when a run fails, so no seeder or file is left behind.
+  seeders.kill();
+  fs.rmSync(work, { recursive: true, force: true });
 }
-seeders.kill();
-fs.rmSync(work, { recursive: true, force: true });
 
 console.log("\naverages:");
 for (const limit of new Set(results.map((r) => r.limit))) {

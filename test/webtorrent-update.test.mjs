@@ -47,6 +47,23 @@ test('an update requested during a pass is not lost', async () => {
   assert.equal(torrent.passes, 2);
 });
 
+test('no wire is asked for blocks while the application holds the torrent back', () => {
+  const updated = [];
+  const torrent = {
+    destroyed: false,
+    wires: [{ id: 1 }, { id: 2 }],
+    _updateWire: (wire) => updated.push(wire.id),
+  };
+
+  torrent._downloadAllowed = () => false;
+  Torrent.prototype._updateWireWrapper.call(torrent);
+  assert.deepEqual(updated, []);
+
+  torrent._downloadAllowed = () => true;
+  Torrent.prototype._updateWireWrapper.call(torrent);
+  assert.deepEqual(updated.sort(), [1, 2]);
+});
+
 test('a download from several peers completes with the right data', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'webtorrent-update-test-'));
   const options = { dht: false, tracker: false, lsd: false, utp: false, webSeeds: false };

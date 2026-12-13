@@ -2,6 +2,7 @@ import fs from "fs-extra";
 import os from "os";
 import path from "path";
 import WebTorrent, { Torrent } from "webtorrent";
+import { createBandwidthSharing, SharedTorrent } from "./bandwidth.js";
 import type { FileInfo, TorrentInfo } from "./torrent-info.js";
 import { getTorrentFile, getTorrentInfo } from "../search/client.js";
 import { getErrorMessage } from "../utils/error.js";
@@ -23,6 +24,8 @@ interface ActiveTorrentInfo extends TorrentInfo {
   uploadSpeed: number;
   peers: number;
   openStreams: number;
+  /** Its part of the download limit (bytes/s) while it shares it with others, or null. */
+  downloadShare: number | null;
   files: ActiveFileInfo[];
 }
 
@@ -74,6 +77,10 @@ const ENABLE_UTP = process.env.ENABLE_UTP !== "false";
 // Minimum time (ms) between file progress checks; file.progress iterates every piece.
 const PROGRESS_CHECK_INTERVAL = 1000;
 
+// Share the download limit equally between the torrents downloading at the same time
+// (default true), so one download can't take the whole limit from another viewer.
+const SHARE_DOWNLOAD_LIMIT = process.env.SHARE_DOWNLOAD_LIMIT !== "false";
+
 const streamClient = new WebTorrent({
   // @ts-ignore
   downloadLimit: DOWNLOAD_SPEED_LIMIT,
@@ -81,6 +88,11 @@ const streamClient = new WebTorrent({
   maxConns: MAX_CONNS_PER_TORRENT,
   utp: ENABLE_UTP,
 });
+
+const bandwidth = SHARE_DOWNLOAD_LIMIT ? createBandwidthSharing(DOWNLOAD_SPEED_LIMIT) : undefined;
+
+// The fields the bandwidth sharing reads and sets exist at runtime (some added by the patch).
+const asShared = (torrent: Torrent) => torrent as unknown as SharedTorrent;
 
 const seedStartedAt = new Map<
   string,
@@ -93,6 +105,7 @@ const fileProgressTrackers = new Map<string, FileProgressTracker>();
 // @ts-expect-error - runtime WebTorrent remove event
 streamClient.on("remove", (torrent) => {
   seedStartedAt.delete(torrent.infoHash);
+  bandwidth?.untrack(asShared(torrent));
 
   for (const [key, tracker] of fileProgressTrackers) {
     if (tracker.torrent !== torrent) continue;
@@ -173,33 +186,38 @@ const reportSeedingTorrents = () => {
 const seedReportTimer = setInterval(reportSeedingTorrents, SEED_REPORT_INTERVAL);
 seedReportTimer.unref();
 
-export const getStats = () => ({
-  uptime: getReadableDuration(Date.now() - launchTime),
-  openStreams: [...openStreams.values()].reduce((a, b) => a + b, 0),
-  // How late (ms) the shared event loop runs; high values slow down every request.
-  eventLoopDelay: getEventLoopDelay(),
-  downloadSpeed: streamClient.downloadSpeed,
-  uploadSpeed: streamClient.uploadSpeed,
-  activeTorrents: streamClient.torrents.map<ActiveTorrentInfo>((torrent) => ({
-    name: torrent.name,
-    infoHash: torrent.infoHash,
-    size: torrent.length,
-    progress: torrent.progress,
-    downloaded: torrent.downloaded,
-    uploaded: torrent.uploaded,
-    downloadSpeed: torrent.downloadSpeed,
-    uploadSpeed: torrent.uploadSpeed,
-    peers: torrent.numPeers,
-    openStreams: openStreams.get(torrent.infoHash) || 0,
-    files: torrent.files.map((file) => ({
-      name: file.name,
-      path: file.path,
-      size: file.length,
-      progress: file.progress,
-      downloaded: file.downloaded,
+export const getStats = () => {
+  const downloadShares = bandwidth?.caps();
+
+  return {
+    uptime: getReadableDuration(Date.now() - launchTime),
+    openStreams: [...openStreams.values()].reduce((a, b) => a + b, 0),
+    // How late (ms) the shared event loop runs; high values slow down every request.
+    eventLoopDelay: getEventLoopDelay(),
+    downloadSpeed: streamClient.downloadSpeed,
+    uploadSpeed: streamClient.uploadSpeed,
+    activeTorrents: streamClient.torrents.map<ActiveTorrentInfo>((torrent) => ({
+      name: torrent.name,
+      infoHash: torrent.infoHash,
+      size: torrent.length,
+      progress: torrent.progress,
+      downloaded: torrent.downloaded,
+      uploaded: torrent.uploaded,
+      downloadSpeed: torrent.downloadSpeed,
+      uploadSpeed: torrent.uploadSpeed,
+      peers: torrent.numPeers,
+      openStreams: openStreams.get(torrent.infoHash) || 0,
+      downloadShare: downloadShares?.get(torrent.infoHash) ?? null,
+      files: torrent.files.map((file) => ({
+        name: file.name,
+        path: file.path,
+        size: file.length,
+        progress: file.progress,
+        downloaded: file.downloaded,
+      })),
     })),
-  })),
-});
+  };
+};
 
 const pendingTorrents = new Map<string, Promise<Torrent | undefined>>();
 
@@ -286,6 +304,7 @@ const addTorrent = (uri: string, torrentFile: Uint8Array, requester: string) =>
           }
 
           console.log(`Added torrent: ${torrent.name || torrent.infoHash} [${requester}]`);
+          bandwidth?.track(asShared(torrent));
           settle(torrent);
         }
       );
