@@ -1,40 +1,10 @@
-import { JackettCategory } from "ts-jackett-api/lib/types/JackettCategory.js";
-import { searchEztv } from "./eztv.js";
-import {
-  ItorrentCategory,
-  ItorrentQuality,
-  searchItorrent,
-} from "./itorrent.js";
-import { searchJackett } from "./jackett.js";
-import { NcoreCategory, searchNcore } from "./ncore.js";
-import { searchYts } from "./yts.js";
-import { InsaneCategory, searchInsane } from "./insane.js";
+import { NcoreCategory, NcoreSearchResult, searchNcore } from "./ncore.js";
+import { createCache } from "../utils/cache.js";
 
 export type TorrentCategory = "movie" | "show";
 
-export type TorrentSource =
-  | "jackett"
-  | "ncore"
-  | "insane"
-  | "itorrent"
-  | "yts"
-  | "eztv";
-
 export interface TorrentSearchOptions {
   categories?: TorrentCategory[];
-  sources?: TorrentSource[];
-  jackett?: {
-    url?: string;
-    apiKey?: string;
-  };
-  ncore?: {
-    user?: string;
-    password?: string;
-  };
-  insane?: {
-    user?: string;
-    password?: string;
-  };
 }
 
 export interface TorrentSearchResult {
@@ -44,133 +14,64 @@ export interface TorrentSearchResult {
   size?: number;
   seeds?: number;
   peers?: number;
-  torrent?: string;
-  magnet?: string;
+  /** Download link of the .torrent file. It contains the account's download key. */
+  torrent: string;
 }
 
-export const searchTorrents = async (
-  query: string,
-  options?: TorrentSearchOptions
-) => {
-  const searchAllCategories = !options?.categories?.length;
-  const searchAllSources = !options?.sources?.length;
+const CATEGORIES: Record<TorrentCategory, NcoreCategory[]> = {
+  movie: [
+    NcoreCategory.Film_HD_HU,
+    NcoreCategory.Film_HD_EN,
+    NcoreCategory.Film_SD_HU,
+    NcoreCategory.Film_SD_EN,
+  ],
+  show: [
+    NcoreCategory.Sorozat_HD_HU,
+    NcoreCategory.Sorozat_HD_EN,
+    NcoreCategory.Sorozat_SD_HU,
+    NcoreCategory.Sorozat_SD_EN,
+  ],
+};
 
-  const promises: Promise<TorrentSearchResult[]>[] = [];
+// Search results are reused for this long (ms): new uploads and seed counts show up
+// with at most this delay.
+const SEARCH_CACHE_TIME = 10 * 60 * 1000;
 
-  if (options?.sources?.includes("jackett") || searchAllSources) {
-    const categories = new Set<JackettCategory>();
+// Results of a search where a later page failed are kept for a shorter time (ms).
+const PARTIAL_SEARCH_CACHE_TIME = 60 * 1000;
 
-    if (options?.categories?.includes("movie") || searchAllCategories) {
-      categories.add(JackettCategory.Movies);
-    }
+const searchCache = createCache<NcoreSearchResult>(500, SEARCH_CACHE_TIME);
 
-    if (options?.categories?.includes("show") || searchAllCategories) {
-      categories.add(JackettCategory.TV);
-    }
+export const getNcoreCategories = (categories?: TorrentCategory[]) => {
+  const wanted: TorrentCategory[] = categories?.length ? categories : ["movie", "show"];
+  return (["movie", "show"] as const).flatMap((category) =>
+    wanted.includes(category) ? CATEGORIES[category] : []
+  );
+};
 
-    promises.push(
-      searchJackett(
-        query,
-        Array.from(categories),
-        options?.jackett?.url,
-        options?.jackett?.apiKey
-      )
-    );
+/**
+ * Searches nCore (all categories when none are given). Results are reused for a few
+ * minutes, for every user, since everyone searches with the same account. Throws when
+ * the search fails.
+ */
+export const searchTorrents = async (query: string, options?: TorrentSearchOptions) => {
+  const categories = getNcoreCategories(options?.categories);
+  const key = `${query}\u0000${categories.join(",")}`;
+
+  const cached = searchCache.get(key);
+  if (cached) {
+    console.log(`Search: ${cached.torrents.length} result(s) for ${query} (cached)`);
+    return cached.torrents;
   }
 
-  if (options?.sources?.includes("ncore") || searchAllSources) {
-    const categories = new Set<NcoreCategory>();
-
-    if (options?.categories?.includes("movie") || searchAllCategories) {
-      categories.add(NcoreCategory.Film_HD_HU);
-      categories.add(NcoreCategory.Film_HD_EN);
-      categories.add(NcoreCategory.Film_SD_HU);
-      categories.add(NcoreCategory.Film_SD_EN);
-    }
-
-    if (options?.categories?.includes("show") || searchAllCategories) {
-      categories.add(NcoreCategory.Sorozat_HD_HU);
-      categories.add(NcoreCategory.Sorozat_HD_EN);
-      categories.add(NcoreCategory.Sorozat_SD_HU);
-      categories.add(NcoreCategory.Sorozat_SD_EN);
-    }
-
-    promises.push(
-      searchNcore(
-        query,
-        Array.from(categories),
-        options?.ncore?.user,
-        options?.ncore?.password
-      )
-    );
-  }
-
-  if (options?.sources?.includes("insane") || searchAllSources) {
-    const categories = new Set<InsaneCategory>();
-
-    if (options?.categories?.includes("movie") || searchAllCategories) {
-      categories.add(InsaneCategory.Film_Hun_SD);
-      categories.add(InsaneCategory.Film_Hun_HD);
-      categories.add(InsaneCategory.Film_Hun_UHD);
-      categories.add(InsaneCategory.Film_Eng_SD);
-      categories.add(InsaneCategory.Film_Eng_HD);
-      categories.add(InsaneCategory.Film_Eng_UHD);
-    }
-
-    if (options?.categories?.includes("show") || searchAllCategories) {
-      categories.add(InsaneCategory.Sorozat_Hun);
-      categories.add(InsaneCategory.Sorozat_Hun_HD);
-      categories.add(InsaneCategory.Sorozat_Hun_UHD);
-      categories.add(InsaneCategory.Sorozat_Eng);
-      categories.add(InsaneCategory.Sorozat_Eng_HD);
-      categories.add(InsaneCategory.Sorozat_Eng_UHD);
-    }
-
-    promises.push(
-      searchInsane(
-        query,
-        Array.from(categories),
-        options?.insane?.user,
-        options?.insane?.password
-      )
-    );
-  }
-
-  if (options?.sources?.includes("itorrent") || searchAllSources) {
-    const categories = new Set<ItorrentCategory>();
-
-    if (options?.categories?.includes("movie") || searchAllCategories) {
-      categories.add(ItorrentCategory.Film);
-    }
-
-    if (options?.categories?.includes("show") || searchAllCategories) {
-      categories.add(ItorrentCategory.Sorozat);
-    }
-
-    const qualities = [
-      ItorrentQuality.HD,
-      ItorrentQuality.SD,
-      ItorrentQuality.CAM,
-    ];
-
-    promises.push(searchItorrent(query, Array.from(categories), qualities));
-  }
-
-  if (options?.sources?.includes("yts") || searchAllSources) {
-    if (options?.categories?.includes("movie") || searchAllCategories) {
-      promises.push(searchYts(query));
-    }
-  }
-
-  if (options?.sources?.includes("eztv") || searchAllSources) {
-    if (options?.categories?.includes("show") || searchAllCategories) {
-      promises.push(searchEztv(query));
-    }
-  }
-
-  const results = (await Promise.all(promises)).flat();
-
-  console.log(`Search: got ${results.length} results for ${query}`);
-
-  return results;
+  const started = Date.now();
+  const result = await searchCache.getOrLoad(
+    key,
+    () => searchNcore(query, categories),
+    (result) => (result.complete ? SEARCH_CACHE_TIME : PARTIAL_SEARCH_CACHE_TIME)
+  );
+  console.log(
+    `Search: ${result.torrents.length} result(s) for ${query} in ${Date.now() - started} ms`
+  );
+  return result.torrents;
 };

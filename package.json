@@ -4,10 +4,17 @@
   "description": "",
   "main": "index.js",
   "type": "module",
+  "engines": {
+    "node": ">=24.24.0"
+  },
   "scripts": {
     "build": "tsc",
+    "test:webtorrent-patch": "node --test test/webtorrent-rarity-map.test.mjs test/webtorrent-update.test.mjs",
+    "bench:webtorrent": "node --no-warnings bench/webtorrent-update/run.mjs",
+    "bench:bandwidth": "tsc && node --no-warnings bench/bandwidth-sharing/run.mjs",
     "start": "node --no-warnings dist/index.js",
-    "dev": "esrun --node-no-warnings --watch src/index.ts"
+    "dev": "tsc && (tsc --watch --preserveWatchOutput & node --watch-path=dist --no-warnings dist/index.js)",
+    "test": "tsc && node --test test/*.test.mjs"
   },
   "keywords": [],
   "author": "",
@@ -21,42 +28,42 @@
     "@types/stremio-addon-sdk": "^1.6.11",
     "@types/tough-cookie": "^4.0.5",
     "@types/webtorrent": "~0.109.8",
-    "esrun": "^3.2.26",
     "typescript": "^5.8.3"
   },
   "dependencies": {
-    "@sentry/node": "^10.19.0",
-    "@sentry/profiling-node": "^10.19.0",
+    "@sentry/node": "^10.51.0",
     "axios": "^1.6.5",
-    "axios-cookiejar-support": "^4.0.7",
     "cheerio": "1.0.0-rc.12",
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
-    "eztv-crawler": "^1.3.6",
     "formdata-node": "^6.0.3",
     "fs-extra": "^11.2.0",
+    "http-cookie-agent": "5.0.4",
     "localtunnel": "^2.0.2",
-    "memory-chunk-store": "^1.3.5",
     "mime": "^4.0.1",
+    "parse-torrent": "11.0.16",
     "stremio-addon-sdk": "^1.6.10",
     "tough-cookie": "^4.1.3",
-    "ts-jackett-api": "^1.0.0",
-    "webtorrent": "^2.4.2",
-    "yts-api-node": "^1.1.3"
+    "webtorrent": "2.4.2"
   },
   "pnpm": {
+    "overrides": {
+      "webrtc-polyfill": "1.2.2",
+      "node-datachannel": "0.33.4",
+      "bittorrent-protocol": "4.1.21",
+      "streamx": "2.28.1"
+    },
     "patchedDependencies": {
-      "stremio-addon-sdk@1.6.10": "patches/stremio-addon-sdk@1.6.10.patch"
+      "stremio-addon-sdk@1.6.10": "patches/stremio-addon-sdk@1.6.10.patch",
+      "webtorrent@2.4.2": "patches/webtorrent@2.4.2.patch",
+      "bittorrent-protocol@4.1.21": "patches/bittorrent-protocol@4.1.21.patch"
     },
     "onlyBuiltDependencies": [
       "bufferutil",
-      "esbuild",
-      "eztv-crawler",
       "fs-native-extensions",
       "node-datachannel",
       "utf-8-validate",
-      "utp-native",
-      "yts-api-node"
+      "utp-native"
     ]
   }
 }

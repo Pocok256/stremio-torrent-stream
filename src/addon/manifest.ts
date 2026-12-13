@@ -2,7 +2,7 @@ import { Manifest } from "stremio-addon-sdk";
 
 export const manifest: Manifest = {
   id: "community.torrent-stream",
-  version: "1.0.0",
+  version: "1.1.0",
   catalogs: [],
   resources: ["stream"],
   types: ["movie", "series"],
@@ -11,7 +11,7 @@ export const manifest: Manifest = {
   background:
     "https://i.etsystatic.com/35367581/r/il/53bf97/4463935832/il_fullxfull.4463935832_3k3g.jpg",
   description:
-    "This addon enables Stremio to stream movies and shows from torrents",
+    "This addon enables Stremio to stream movies and shows from nCore torrents",
   idPrefixes: ["tt"],
   behaviorHints: {
     // @ts-ignore
@@ -20,65 +20,10 @@ export const manifest: Manifest = {
   },
   config: [
     {
-      title: "Enable Jackett search",
-      key: "enableJackett",
-      type: "checkbox",
-    },
-    {
-      title: "Jackett API URL",
-      key: "jackettUrl",
-      type: "text",
-    },
-    {
-      title: "Jackett API Key",
-      key: "jackettKey",
+      // The key stays "nCoreToken": installed addons send the token under this name.
+      title: "Access token",
+      key: "nCoreToken",
       type: "password",
-    },
-    {
-      title: "Enable nCore search",
-      key: "enableNcore",
-      type: "checkbox",
-      default: "checked",
-    },
-    {
-      title: "nCore username",
-      key: "nCoreUser",
-      type: "text",
-    },
-    {
-      title: "nCore password",
-      key: "nCorePassword",
-      type: "password",
-    },
-    {
-      title: "Enable iNSANE search",
-      key: "enableInsane",
-      type: "checkbox",
-    },
-    {
-      title: "iNSANE username",
-      key: "insaneUser",
-      type: "text",
-    },
-    {
-      title: "iNSANE password",
-      key: "insanePassword",
-      type: "password",
-    },
-    {
-      title: "Enable iTorrent search",
-      key: "enableItorrent",
-      type: "checkbox",
-    },
-    {
-      title: "Enable YTS search",
-      key: "enableYts",
-      type: "checkbox",
-    },
-    {
-      title: "Enable EZTV search",
-      key: "enableEztv",
-      type: "checkbox",
     },
     {
       title: "Use titles for torrent search",

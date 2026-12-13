@@ -5,15 +5,21 @@ services:
     ports:
       - 58827:58827
       - 58828:58828
-    restart: unless-stopped
     environment:
-      # Uncomment and set your Sentry DSN to enable error tracking
-      - SENTRY_DSN=https://your-sentry-dsn@sentry.io/project-id
-      - NODE_ENV=production
-
-  jackett:
-    image: lscr.io/linuxserver/jackett:latest
-    container_name: jackett
-    ports:
-      - 9117:9117
+      NCORE_USER: ${NCORE_USER:-}
+      NCORE_PASSWORD: ${NCORE_PASSWORD:-}
+      NCORE_TOKENS: ${NCORE_TOKENS:-}
+      STREAM_URL_SECRET: ${STREAM_URL_SECRET:-}
+      ADMIN_USER: ${ADMIN_USER:-}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      SHARE_DOWNLOAD_LIMIT: ${SHARE_DOWNLOAD_LIMIT:-true}
+      NCORE_TIMEOUT: ${NCORE_TIMEOUT:-}
+      TORRENT_FILE_TIMEOUT: ${TORRENT_FILE_TIMEOUT:-}
+      TORRENT_TIMEOUT: ${TORRENT_TIMEOUT:-}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      SENTRY_TRACES_SAMPLE_RATE: ${SENTRY_TRACES_SAMPLE_RATE:-0.1}
+      SENTRY_PROFILE_SESSION_SAMPLE_RATE: ${SENTRY_PROFILE_SESSION_SAMPLE_RATE:-0}
+      SENTRY_ENABLE_LOGS: ${SENTRY_ENABLE_LOGS:-false}
+      SENTRY_SEND_DEFAULT_PII: ${SENTRY_SEND_DEFAULT_PII:-false}
     restart: unless-stopped

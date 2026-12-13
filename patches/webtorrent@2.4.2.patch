@@ -1,0 +1,87 @@
+diff --git a/lib/peer.js b/lib/peer.js
+index 39d26b8091eb0b26393b929adef4d39498f59790..2b52e77df3daeaea9e717ee663ad91e13ffcad80 100644
+--- a/lib/peer.js
++++ b/lib/peer.js
+@@ -181,9 +181,16 @@ export default class Peer extends EventEmitter {
+ 
+   setThrottlePipes () {
+     const self = this
++    // Keep the throttles so destroy() can release them: a ThrottleGroup lives as long as
++    // the client and holds every throttle until it is destroyed, which would otherwise
++    // keep the whole pipeline (wire, connection, buffers) alive if the pipeline does not
++    // tear itself down (e.g. a clean remote close).
++    const downThrottle = this.throttleGroups.down.throttle()
++    const upThrottle = this.throttleGroups.up.throttle()
++    this._throttles = [downThrottle, upThrottle]
+     pipeline(
+       this.conn,
+-      this.throttleGroups.down.throttle(),
++      downThrottle,
+       new Transform({
+         transform (chunk, callback) {
+           self.emit('download', chunk.length)
+@@ -192,7 +199,7 @@ export default class Peer extends EventEmitter {
+         }
+       }),
+       this.wire,
+-      this.throttleGroups.up.throttle(),
++      upThrottle,
+       new Transform({
+         transform (chunk, callback) {
+           self.emit('upload', chunk.length)
+@@ -299,6 +306,10 @@ export default class Peer extends EventEmitter {
+       conn.destroy()
+     }
+     if (wire) wire.destroy()
++    if (this._throttles) {
++      for (const throttle of this._throttles) throttle.destroy()
++      this._throttles = null
++    }
+     if (swarm) swarm.removePeer(this.id)
+   }
+ }
+diff --git a/lib/rarity-map.js b/lib/rarity-map.js
+index 3b3433f88fc56d303fd28e953ce504ead80110ae..431ca7cd5bf62136b04ec071e8e36ffe36601504 100644
+--- a/lib/rarity-map.js
++++ b/lib/rarity-map.js
+@@ -13,6 +13,8 @@ export default class RarityMap {
+       this._initWire(wire)
+     }
+     this._onWireHave = index => {
++      // Peer-provided indices must not grow the array used by recalculate().
++      if (!Number.isInteger(index) || index < 0 || index >= this._numPieces) return
+       this._pieces[index] += 1
+     }
+     this._onWireBitfield = () => {
+diff --git a/lib/torrent.js b/lib/torrent.js
+index 5bd99b82447fb52d78f9ebdee5136e2c2ba7f46d..36252be25415dc04038b051a6c81781a5bbb1c11 100644
+--- a/lib/torrent.js
++++ b/lib/torrent.js
+@@ -1368,12 +1368,26 @@ export default class Torrent extends EventEmitter {
+     if (IDLE_CALLBACK) {
+       IDLE_CALLBACK(() => this._updateWireWrapper(), { timeout: 250 })
+     } else {
+-      this._updateWireWrapper()
++      // Every received block and every HAVE message of every peer asks for an update.
++      // Running a full pass over all wires for each of them (from a microtask, before
++      // any I/O) kept the event loop busy for seconds at high download speeds. One pass
++      // per event loop turn, after the I/O of that turn, gives every wire the same
++      // chance to request more.
++      if (this._updateScheduled) return
++      this._updateScheduled = true
++      const schedule = typeof setImmediate === 'function' ? setImmediate : (fn) => setTimeout(fn, 0)
++      schedule(() => {
++        this._updateScheduled = false
++        this._updateWireWrapper()
++      })
+     }
+   }
+ 
+   _updateWireWrapper () {
+     if (this.destroyed) return
++    // The application may hold back new block requests of this torrent for a while, e.g.
++    // to share the download limit between torrents. Every request starts here.
++    if (this._downloadAllowed && !this._downloadAllowed()) return
+     // update wires in random order for better request distribution
+     const ite = randomIterate(this.wires)
+     let wire
